@@ -10,7 +10,7 @@
 
 - **Estilo:** aplicación web desplegada en **AWS serverless** (RNF-18) con un backend de **4 microservicios**: `Auth`, `Dogs`, `Requests` y `Recommendation`. Cada uno es una función AWS Lambda con **despliegue propio e independiente**, detrás de una API REST común. La aplicación web (frontend) no es un microservicio.
 - **Propiedad de los datos (base de datos por servicio):** cada microservicio es **dueño de sus datos**: tiene su propia base de datos y es el único que la lee y escribe. Ningún servicio accede a la base de otro; lo que necesita lo pide por su API. **No hay claves foráneas, JOIN ni transacciones entre servicios.** El almacenamiento es **políglota**, con el motor que mejor encaja con cada servicio y con el menor costo: `Dogs` y `Auth` usan bases **relacionales** (PostgreSQL), cada una con su propia base de datos dentro de **un mismo cluster** de Amazon Aurora Serverless; `Auth` guarda además sus sesiones y enlaces de correo en una tabla de **Amazon DynamoDB** por su expiración automática. `Requests` y `Recommendation` usan tablas de DynamoDB (bajo demanda, con cobro por uso). El acceso se controla con permisos IAM por servicio (DynamoDB y Data API). El cluster es solo la infraestructura que aloja las bases `auth` y `dogs`: **ningún servicio lee ni escribe la base del otro**.
-- **Comunicación mixta:** las **consultas** entre servicios son síncronas, con límite de tiempo; las **escrituras que cruzan servicios** viajan como **eventos** por Amazon SNS y Amazon SQS, publicados con el patrón *outbox* (sección 4).
+- **Comunicación mixta:** las **consultas** entre servicios son síncronas, con límite de tiempo; las **escrituras que cruzan servicios** viajan como **eventos** por Amazon SNS (con suscripción directa de Lambda y una DLQ en SQS), publicados con el patrón *outbox* (sección 4).
 - **Lenguaje y paradigma:** TypeScript en cliente y servidor. El servidor usa **programación funcional**: **no se implementan clases reales**; el comportamiento son funciones que reciben datos y devuelven datos (las «clases» de `adog_CLS.md` son un modelo conceptual y sus operaciones se implementan como funciones).
 - **Integraciones aisladas:** el almacenamiento de imágenes, el envío de correos y el Servicio de IA se acceden solo mediante **adaptadores**, que forman una **librería compartida** (no un servicio): un tipo de contrato y un módulo de funciones que lo cumple, recibido como parámetro, de modo que el proveedor pueda cambiarse sin tocar el negocio (RNF-13). La librería compartida incluye también el cliente de comunicación entre servicios y el contrato de errores (sección 4).
 - **Infraestructura como código con SST v4:** cada microservicio, la aplicación web y la infraestructura base tienen **su propio repositorio** con su aplicación de SST, y se despliegan por separado en dos etapas: `dev` y `prod`. Los repositorios se enlazan desde `adogtame-docs` como submódulos en `repos/` (sección 8).
@@ -24,7 +24,7 @@
 |---|---|
 | Nombre | Diagrama de componentes del sistema Adogtame |
 | Objetivo | Mostrar cómo se organiza todo el sistema, qué microservicios y servicios de AWS intervienen, qué datos posee cada uno y por dónde viaja cada petición, desde el navegador hasta la base de datos y los servicios externos. |
-| Elementos principales | **Capas:** presentación, entrega y perímetro, microservicios, integración (librería compartida), datos y servicios externos. **Componentes:** navegador y aplicación web; CloudFront, S3, WAF (solo en producción) y API Gateway (HTTP API); cuatro microservicios en Lambda (`Auth`, `Dogs`, `Requests`, `Recommendation`); tres adaptadores; una base de datos por servicio (bases PostgreSQL `auth` y `dogs` en un cluster de Aurora Serverless; tablas DynamoDB para las sesiones de `Auth`, `Requests` y `Recommendation`) y S3 (fotos); SNS y SQS para los eventos; SES y Servicio de IA (Google Gemini); CloudWatch. |
+| Elementos principales | **Capas:** presentación, entrega y perímetro, microservicios, integración (librería compartida), datos y servicios externos. **Componentes:** navegador y aplicación web; CloudFront, S3, WAF (solo en producción) y API Gateway (HTTP API); cuatro microservicios en Lambda (`Auth`, `Dogs`, `Requests`, `Recommendation`); tres adaptadores; una base de datos por servicio (bases PostgreSQL `auth` y `dogs` en un cluster de Aurora Serverless; tablas DynamoDB para las sesiones de `Auth`, `Requests` y `Recommendation`) y S3 (fotos); SNS para los eventos (con una DLQ en SQS por consumidor); SES y Servicio de IA (Google Gemini); CloudWatch. |
 | Reglas aplicadas | Todo el tráfico va por HTTPS y entra por CloudFront (con WAF en producción) hacia API Gateway (50 peticiones/s, 429 al exceder). Cada servicio autoriza por rol y propiedad y accede solo a su propia base de datos. Las consultas entre servicios son síncronas y las escrituras que cruzan servicios son eventos; ambas se resumen en la sección 3.2. Los servicios externos se acceden únicamente por adaptadores. |
 | Justificación | Separa las responsabilidades por dominio con propiedad de datos y despliegue independiente, hace visible dónde se cumple cada RNF (seguridad, costo, disponibilidad, sustitución de proveedores) y se mantiene barato: las bases relacionales de `Auth` y `Dogs` comparten un cluster que se pausa sin uso; los demás servicios usan DynamoDB bajo demanda. |
 | Imagen | El diagrama completo está en el bloque Mermaid de abajo. |
@@ -58,7 +58,7 @@ flowchart TB
 
     subgraph EVT["Mensajería de eventos"]
         SNS["Amazon SNS<br/>un tema por servicio que publica"]
-        SQS["Amazon SQS<br/>una cola por consumidor + DLQ"]
+        DLQ["Cola de fallos (SQS)<br/>una DLQ por consumidor, sin consumidor propio"]
     end
 
     subgraph DAT["Capa de datos"]
@@ -99,11 +99,14 @@ flowchart TB
     AUTH ==>|eventos vía outbox| SNS
     DOGS ==>|eventos vía outbox| SNS
     REQS ==>|eventos vía outbox| SNS
-    SNS ==>|filtro por tipo de evento| SQS
-    SQS ==>|consumidores| AUTH
-    SQS ==>|consumidores| DOGS
-    SQS ==>|consumidores| REQS
-    SQS ==>|consumidores| REC
+    SNS ==>|"suscripción directa de Lambda, filtro por tipo"| AUTH
+    SNS ==>|"suscripción directa de Lambda, filtro por tipo"| DOGS
+    SNS ==>|"suscripción directa de Lambda, filtro por tipo"| REQS
+    SNS ==>|"suscripción directa de Lambda, filtro por tipo"| REC
+    AUTH -.->|eventos que fallan tras los reintentos| DLQ
+    DOGS -.->|eventos que fallan tras los reintentos| DLQ
+    REQS -.->|eventos que fallan tras los reintentos| DLQ
+    REC -.->|eventos que fallan tras los reintentos| DLQ
 
     AUTH --> ACOR
     REQS --> ACOR
@@ -122,7 +125,7 @@ flowchart TB
     APIGW -.->|registros y métricas| CW
 ```
 
-Las flechas punteadas entre microservicios son consultas síncronas internas; las flechas gruesas son eventos que pasan por SNS y SQS (sección 4). Todos los servicios, además, validan la sesión contra `Auth` mediante el autorizador de API Gateway.
+Las flechas punteadas entre microservicios son consultas síncronas internas; las flechas gruesas son eventos que pasan por SNS y llegan directo a la función consumidora (sección 4). Todos los servicios, además, validan la sesión contra `Auth` mediante el autorizador de API Gateway.
 
 ---
 
@@ -134,7 +137,7 @@ Cada microservicio agrupa los casos de uso de un dominio. Todos validan y saniti
 |---|---|---|
 | APIs HTTP (API Gateway) | Exponen cada microservicio por HTTPS, ejecutan el autorizador de sesión y limitan el tráfico. | Una API por microservicio, con dominio propio; CloudFront las reúne en `/api/<servicio>`. |
 | Microservicios (Lambda) | Ejecutan las reglas de cada dominio. | Funciones TypeScript sin estado; despliegue independiente; base de datos propia. |
-| Mensajería (SNS + SQS) | Lleva los eventos de las escrituras que cruzan servicios. | Un tema SNS por servicio que publica; una cola SQS por consumidor, con filtro por tipo de evento y cola de mensajes fallidos (DLQ). |
+| Mensajería (SNS) | Lleva los eventos de las escrituras que cruzan servicios. | Un tema SNS por servicio que publica; cada consumidor es una función Lambda suscrita directamente al tema, con filtro por tipo de evento, reintentos asíncronos de Lambda y una cola SQS de fallos (DLQ) sin consumidor. |
 | Librería compartida | Adaptadores (S3, SES, IA), cliente interno, contrato de errores, validación y sanitización. | No es un servicio; se incluye en cada despliegue. Cambiar de proveedor no toca la lógica de negocio (RNF-13). |
 | Bases de datos (una por servicio) | PostgreSQL en Aurora Serverless para `Auth` y `Dogs` (una base cada uno en el mismo cluster); tablas DynamoDB para las sesiones de `Auth`, `Requests` y `Recommendation`. Entre ellas se reparten las 15 entidades del MER. | Cada servicio es dueño de su base; sin FK, JOIN ni transacciones entre bases; borrado lógico. |
 | Almacenamiento de fotos (S3 + CloudFront) | Guarda y sirve las imágenes públicas. | La base solo guarda la clave del archivo. |
@@ -201,7 +204,7 @@ Reglas de estas llamadas:
 | Correo | `IServicioCorreo` | Amazon SES (`CorreoSES`) | `Auth` (enlaces), `Requests` (resultado de verificación) |
 | IA | `IServicioIA` | Google Gemini, modelo Flash-Lite en su versión estable vigente al implementar (`ServicioIAExterno`) | `Recommendation` |
 
-Las imágenes se validan por su contenido real, se guardan con nombre generado y sin metadatos y se sirven sin permisos de ejecución (RNF-22). Al Servicio de IA solo se envían las respuestas del test y los atributos de los candidatos, nunca datos de identidad (RNF-09). **Quién envía cada correo:** `Auth` envía todos los enlaces de sus tokens (confirmación de registro, recuperación, cambio de correo y definición de contraseña, incluido el aviso de aprobación del refugio, que lleva ese enlace); `Requests` envía los resultados de verificación (rescatista aprobado o rechazado y refugio rechazado). Cada envío sale de la cola del propio servicio (sección 4.2).
+Las imágenes se validan por su contenido real, se guardan con nombre generado y sin metadatos y se sirven sin permisos de ejecución (RNF-22). Al Servicio de IA solo se envían las respuestas del test y los atributos de los candidatos, nunca datos de identidad (RNF-09). **Quién envía cada correo:** `Auth` envía todos los enlaces de sus tokens (confirmación de registro, recuperación, cambio de correo y definición de contraseña, incluido el aviso de aprobación del refugio, que lleva ese enlace); `Requests` envía los resultados de verificación (rescatista aprobado o rechazado y refugio rechazado). Cada envío lo hace la función consumidora del propio servicio (sección 4.2).
 
 **Servicio de IA:** la clave de Gemini se guarda como secreto de SST (`sst.Secret`). Su costo se paga en Google, fuera del presupuesto de AWS, y se controla con el tope de USD 5 al mes (RNF-18). En la capa gratuita, Google puede usar lo enviado para mejorar sus productos; por RNF-09 no se envían datos de identidad.
 
@@ -244,20 +247,20 @@ Consecuencias de que cada servicio sea dueño de sus datos:
 ### 4.1. Principios
 
 - **Consultas síncronas:** cuando un servicio necesita un dato de otro para continuar (validar la sesión, saber si un perro está disponible, obtener candidatos), lo pide con una llamada síncrona con límite de tiempo.
-- **Escrituras entre servicios por eventos:** cuando un cambio en un servicio debe provocar un cambio en otro (marcar un perro adoptado, rechazar solicitudes, dar de baja una cuenta, cambiar un rol), el servicio guarda su cambio y publica un **evento**. Los servicios interesados lo reciben por su cola y aplican su parte.
+- **Escrituras entre servicios por eventos:** cuando un cambio en un servicio debe provocar un cambio en otro (marcar un perro adoptado, rechazar solicitudes, dar de baja una cuenta, cambiar un rol), el servicio guarda su cambio y publica un **evento**. Los servicios interesados lo reciben en su función consumidora (suscrita al tema) y aplican su parte.
 - **Excepción:** crear la cuenta del refugio al aprobar su solicitud (flujo F2) es síncrono, porque `Auth` puede rechazarla (correo en uso) y el administrador debe ver el resultado en el momento.
 - **`async/await` de TypeScript no difiere trabajo:** una función Lambda se congela al responder, por lo que **no se usan promesas sin esperar (*fire-and-forget*)**. El trabajo diferido siempre pasa por una cola.
 
-### 4.2. Eventos: SNS, SQS y *outbox*
+### 4.2. Eventos: SNS directo a Lambda y *outbox*
 
-- **Temas y colas:** cada servicio que publica tiene **un tema SNS** (`Auth`, `Dogs` y `Requests`), definido en `adogtame-infra` para que ningún microservicio dependa del despliegue de otro; su ARN se publica en SSM. Cada servicio que consume tiene **su cola SQS**, suscrita a los temas que le interesan con un **filtro por tipo de evento**, y una **cola de mensajes fallidos (DLQ)** tras 5 intentos. Se definen en SST con `sst.aws.SnsTopic`, `sst.aws.Queue` y `subscribeQueue`.
+- **Temas y consumidores (SNS → Lambda directo, sin colas):** cada servicio que publica tiene **un tema SNS** (`Auth`, `Dogs` y `Requests`), definido en `adogtame-infra` para que ningún microservicio dependa del despliegue de otro; su ARN se publica en SSM. Cada servicio que consume tiene **una función `Events` suscrita directamente a los temas** que le interesan, con un **filtro por tipo de evento**. **No hay colas SQS consumidoras ni *event source mappings***: un mapeo de SQS sondea de forma continua y tiene costo en reposo, mientras que una suscripción SNS → Lambda no cuesta nada si no hay eventos. SNS invoca la función de forma asíncrona; **Lambda reintenta dos veces** y, agotados los intentos, envía el evento a una **cola SQS de fallos (DLQ) sin consumidor** (no cuesta mientras está vacía; una alarma avisa si recibe mensajes). Se definen en SST con la ayuda `suscribirFuncionASns` de `@adogtame/shared/sst`, que crea la función, la DLQ, la configuración asíncrona (`FunctionEventInvokeConfig`) y las suscripciones con filtro. El consumidor de la librería compartida acepta eventos de SNS (`Records[].Sns`) y de SQS.
 - ***Outbox* en DynamoDB** (`Requests`): el cambio y el registro del evento se guardan en la **misma transacción** (`TransactWriteItems`). DynamoDB Streams entrega los registros nuevos del *outbox* a una función que los publica en SNS.
 - ***Outbox* en PostgreSQL** (`Auth` y `Dogs`): una tabla `outbox` se escribe en la **misma transacción** que el cambio. La función publica el evento justo después de confirmar la transacción y lo marca como enviado. Si la publicación falla, el evento queda pendiente y **la siguiente invocación del servicio que use la base** lo reenvía antes de responder (con un límite por invocación). No hay tarea programada: una tarea periódica despertaría la base pausada (unos USD 3 a 4 al mes por cada una). A cambio, un evento pendiente puede tardar hasta la siguiente petición en salir.
 - **Contenido de un evento:** identificador único, tipo, fecha del cambio, identificador de la entidad, clave de idempotencia, identificador de petición y los datos mínimos para aplicarlo.
-- **Entrega al menos una vez:** SQS puede entregar un evento más de una vez, por lo que **todo consumidor es idempotente** (clave de idempotencia, como el id de la solicitud o del usuario).
+- **Entrega al menos una vez:** SNS y los reintentos de Lambda pueden entregar un evento más de una vez, por lo que **todo consumidor es idempotente** (clave de idempotencia, como el id de la solicitud o del usuario).
 - **Sin orden garantizado:** los eventos pueden llegar desordenados (por ejemplo, `CuentaRestaurada` antes que `CuentaEliminada`). El consumidor compara la fecha del cambio con la última que aplicó a esa entidad e ignora los eventos más antiguos.
 - **Consistencia eventual:** entre la publicación y el consumo pasa un intervalo corto (normalmente segundos). Por ejemplo, al aceptar una adopción, el perro puede verse disponible un momento más; una solicitud que entre en ese intervalo queda rechazada al procesarse `PerroAdoptado`.
-- **Correos:** cada servicio guarda el dato (token o resultado) junto con un evento de correo en su *outbox*; su propio consumidor envía el correo por SES. Si SES falla, SQS reintenta; el dato nunca se pierde (RNF-11).
+- **Correos:** cada servicio guarda el dato (token o resultado) junto con un evento de correo en su *outbox*; su propio consumidor envía el correo por SES. Si SES falla, Lambda reintenta y, agotados los intentos, el evento queda en la DLQ; el dato nunca se pierde (RNF-11). En `dev`, SES está en *sandbox* y el consumidor además registra el enlace en CloudWatch.
 
 | Evento | Lo publica | Lo consumen | Efecto |
 |---|---|---|---|
@@ -285,7 +288,7 @@ Los límites se fijan al máximo que permite AWS. Cada nivel queda por debajo de
 | Funciones que atienden al usuario | 30 s | Máximo útil: API Gateway corta a los 30 s. |
 | Consultas internas síncronas | 25 s | Deja margen a la función que llama. |
 | Servicio de IA | 20 s, recortado a lo que quede de la petición menos 2 s | RNF-02; pasado ese tiempo se usa el respaldo. El recorte asegura que el respaldo se responda antes del corte de 30 s, aunque la consulta previa a `Dogs` haya tardado. |
-| Funciones que consumen colas | 60 s | SQS oculta el mensaje 6 veces ese tiempo (6 min); con el máximo de 900 s, un mensaje colgado se reintentaría a los 90 min. |
+| Funciones que consumen eventos | 60 s | Invocación asíncrona desde SNS: dos reintentos de Lambda (con espera creciente) y edad máxima del evento de 1 hora antes de ir a la DLQ. |
 | Tamaño máximo por foto | 2 MB | Igual que la foto de la solicitud de refugio; muy por debajo del límite de 6 MB de Lambda. |
 
 ### 4.5. Con el frontend
@@ -313,8 +316,8 @@ Los límites se fijan al máximo que permite AWS. Cada nivel queda por debajo de
 | Autorización en cada servicio, no en el cliente | Ocultar opciones en la interfaz no es seguridad. | RNF-04 |
 | Sesiones y enlaces de correo de `Auth` en DynamoDB con `token_hash` y TTL | Permite cerrar por inactividad y en todos los dispositivos sin estado en el servidor; validar una sesión no despierta Aurora y la limpieza es gratuita. | RNF-25 |
 | Adaptadores para S3, SES e IA en una librería compartida | Cambiar de proveedor sin modificar el negocio. | RNF-13 |
-| Consultas síncronas; escrituras entre servicios por eventos (SNS + SQS + *outbox*) | Una escritura que cruza servicios no depende de que el otro esté disponible en ese momento: SQS reintenta, la DLQ guarda lo que falla y el *outbox* garantiza que el evento sale si el cambio se guardó. | RNF-11 |
-| Correos por cola; recomendaciones síncronas con *timeout* y respaldo | Si el correo falla, SQS lo reintenta sin perder el dato; si la IA falla, se muestran las recomendaciones de respaldo. | RNF-02, RNF-11, RNF-19 |
+| Consultas síncronas; escrituras entre servicios por eventos (SNS → Lambda + *outbox*) | Una escritura que cruza servicios no depende de que el otro esté disponible en ese momento: Lambda reintenta, la DLQ guarda lo que falla y el *outbox* garantiza que el evento sale si el cambio se guardó. Sin colas consumidoras, no hay costo en reposo. | RNF-11 |
+| Correos por evento; recomendaciones síncronas con *timeout* y respaldo | Si el correo falla, Lambda lo reintenta y, si se agotan los intentos, queda en la DLQ sin perder el dato; si la IA falla, se muestran las recomendaciones de respaldo. | RNF-02, RNF-11, RNF-19 |
 | SST v4 como infraestructura como código, un repositorio por servicio | Cada servicio se despliega sin coordinar con los demás; dos etapas (`dev` y `prod`). | RNF-13, RNF-18 |
 | Aurora Serverless v2 con Data API y pausa automática (0 ACU), un cluster para `Auth` y `Dogs` | Sin funciones en VPC, sin NAT ni RDS Proxy, sin costo de capacidad cuando no se usa y un solo secreto. | RNF-01, RNF-18 |
 | *Outbox* de PostgreSQL sin tarea periódica | Los pendientes se reenvían en la siguiente petición; nada despierta la base sin usuarios. | RNF-11, RNF-18 |
@@ -364,7 +367,7 @@ El presupuesto mensual de AWS se fija en **USD 20** (RNF-24). La etapa `prod` no
 | Costo de las bases y presupuesto | Un cluster de Aurora Serverless v2 a 0 ACU para `Auth` y `Dogs`, solo en `dev` por ahora; presupuesto de AWS de USD 20 al mes (§5.1; actualizado en I0.4). |
 | WAF | Solo en la etapa `prod`; desactivado hasta que se necesite (§3.4). |
 | Servicio de IA | Google Gemini, modelo Flash-Lite estable vigente (§3.5). |
-| Comunicación entre servicios | Consultas síncronas; escrituras por eventos con SNS, SQS y *outbox* (§4). |
+| Comunicación entre servicios | Consultas síncronas; escrituras por eventos con SNS directo a Lambda, DLQ en SQS y *outbox* (§4). |
 | Tiempos límite y tamaño de foto | Tabla de la sección 4.4. |
 | Quién envía cada correo | `Auth` los enlaces; `Requests` los resultados de verificación (§3.5). |
 
