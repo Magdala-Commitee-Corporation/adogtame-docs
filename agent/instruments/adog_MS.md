@@ -58,7 +58,10 @@ El servicio **nunca confía en un rol enviado por el cliente**. Cada operación 
 ### 2.2. Rutas y formato
 
 - API REST con JSON, una ruta base por servicio. Las fechas van en formato ISO 8601 y los identificadores son UUID.
-- Las rutas de este documento son **orientativas**: sirven para dimensionar el trabajo y se confirman en el contrato.
+- Las rutas de este documento se confirmaron en la integración (I-integración): en las tablas figuran con el prefijo del servicio, pero la ruta **pública** es `/api/<servicio>/<ruta>` por el mismo dominio de la web (por ejemplo `POST /api/auth/login`); CloudFront quita `/api/<servicio>` (con o sin barra final) y cada servicio sirve sus rutas desde `/`.
+- **Listas paginadas** (`GET /dogs`, `/dogs/mine`, `/dogs/favorites`): `{ items, total, pagina, limite }` con `pagina` (1) y `limite` (100, máximo 100). Las demás listas (`/auth/rescuers`, `/auth/users`, `/requests/adoptions/mine`...) son arreglos.
+- **Sesión y CSRF:** cookie `adog_sesion` con `HttpOnly; Secure; SameSite=Strict`. En `POST`, `PUT`, `PATCH` y `DELETE` el `Origin` debe ser uno de los de la web (`https://dev.adogtame.vieerr.xyz`, `https://adogtame.vieerr.xyz`, `http://localhost:5173`) o faltar; una petición **con** la cookie y **sin** `Origin` se rechaza con 403 `SIN_PERMISO`. Con `Strict`, abrir un enlace de correo carga la web sin cookie la primera vez; los enlaces van con *token*, así que no afecta.
+- Las respuestas de error no se almacenan en caché de CloudFront (TTL 0).
 - Las operaciones internas (entre servicios) no se exponen por API Gateway (sección 7).
 
 ### 2.3. Contrato de errores
@@ -83,8 +86,8 @@ Los mensajes de negocio son los del ERS (por ejemplo «El correo ya está regist
 Resumen de `adog_ARCH.md` §4, que se aplica a todo el catálogo de la sección 7:
 
 - **Consultas:** invocación síncrona de Lambda mediante el cliente interno de la librería compartida; el servicio llamado comprueba que el llamante es otro servicio de Adogtame. Tiempo límite de 25 s y reintento acotado solo en operaciones seguras de repetir.
-- **Escrituras que cruzan servicios:** el servicio guarda su cambio y el evento en la **misma transacción** (*outbox*) y el evento llega por SNS a la cola SQS de cada consumidor. La única escritura síncrona es `crearCuentaRefugio` (flujo F2).
-- Todo evento y toda escritura síncrona llevan una **clave de idempotencia** (por ejemplo el id de la solicitud); los consumidores la usan porque SQS puede entregar un evento más de una vez, e ignoran los eventos con fecha anterior al último cambio aplicado.
+- **Escrituras que cruzan servicios:** el servicio guarda su cambio y el evento en la **misma transacción** (*outbox*) y el evento llega por SNS a la función consumidora de cada servicio, suscrita directamente al tema (sin colas intermedias; los fallos tras los reintentos de Lambda van a una DLQ). La única escritura síncrona es `crearCuentaRefugio` (flujo F2).
+- Todo evento y toda escritura síncrona llevan una **clave de idempotencia** (por ejemplo el id de la solicitud); los consumidores la usan porque SNS y los reintentos de Lambda pueden entregar un evento más de una vez, e ignoran los eventos con fecha anterior al último cambio aplicado.
 - Se propaga el identificador de petición y la identidad; máximo **dos saltos** de consultas por petición del usuario y datos de otros dominios pedidos **en lote**.
 - Una consulta invocada por otro servicio **no vuelve a llamar al invocante**.
 
@@ -150,20 +153,22 @@ Que el perfil corresponda al rol (persona para MIEMBRO, RESCATISTA y ADMINISTRAD
 |---|---|---|---|
 | `POST /auth/register` | RF-05 | Visitante | Valida datos (nombre máx. 120, teléfono de 10 dígitos que inicia con 09, mayor de 18 años) y que el correo sea único **sin pertenecer a ninguna cuenta ni a una solicitud de refugio pendiente**. Crea la cuenta como MIEMBRO y envía el enlace de confirmación. |
 | `POST /auth/email/confirm` | RF-05 | Visitante | Confirma el correo con el enlace (un solo uso, 24 h). Sin confirmar no se inicia sesión. |
-| `POST /auth/login` | RF-07 | Visitante | Valida credenciales, correo confirmado y cuenta no eliminada; abre la sesión. Los mensajes no revelan si un correo está registrado. |
+| `POST /auth/email/resend` | RF-05 | Visitante | `{ correo }` → 204 siempre. Reenvía el enlace de confirmación si la cuenta existe y no está confirmada (flujo F1). |
+| `POST /auth/login` | RF-07 | Visitante | Valida credenciales, correo confirmado y cuenta no eliminada; abre la sesión. Responde `{ idUsuario, rol }` y la cookie. Los mensajes no revelan si un correo está registrado. |
 | `POST /auth/logout` | RF-34 | Registrado | Cierra la sesión actual o todas las del usuario. |
 | `POST /auth/password/forgot` | RF-08 | Visitante | Envía un enlace de 10 min (mismo mensaje exista o no el correo). |
 | `POST /auth/password/reset` | RF-08 | Visitante | Define la contraseña con el enlace y cierra todas las sesiones. |
 | `POST /auth/password/define` | RF-25, RF-26 | Visitante | Define la contraseña de una cuenta creada por aprobación o por un administrador; el mismo enlace confirma el correo (RN-13). |
 | `PUT /auth/me/password` | RF-10 | Registrado | Exige la contraseña actual; cierra las demás sesiones y mantiene la actual. |
 | `GET` y `PUT /auth/me` | RF-09 | Registrado | Consulta y edita los datos del propio perfil, excepto correo y tipo de cuenta. La foto se guarda por el adaptador de almacenamiento. |
+| `POST /auth/me/photo` | RF-09 | Registrado | Foto de perfil: multipart (campo `file`) o la imagen como cuerpo; máx. 2 MB, JPEG, PNG o WebP por sus bytes, sin metadatos. Se guarda en `perfiles/<idUsuario>/` y devuelve la cuenta con `perfil.fotoUrl` (clave en `/fotos/<clave>`). |
 | `POST /auth/me/email` y `POST /auth/me/email/confirm` | RF-31 | Registrado | Pide el cambio con la contraseña actual y envía el enlace al nuevo correo; el correo solo cambia al confirmar. La unicidad se comprueba al pedirlo y al confirmarlo (RN-07). |
 | `DELETE /auth/me` | RF-11 | Registrado, excepto ADMINISTRADOR | Advierte y, al confirmar, da de baja la cuenta (sección 8, flujo F6). |
 | `GET /auth/rescuers` y `GET /auth/shelters` | RF-03 | Público | Listados de cuentas verificadas (nombre, foto e insignia). |
-| `GET /auth/users/{id}` | RF-03, RF-04 | Público | Perfil público con los perros publicados (pedidos a `Dogs`). Teléfono y correo solo con sesión (RN-15). Una cuenta eliminada responde 404. |
+| `GET /auth/users/{id}` | RF-03, RF-04 | Público | Perfil público `{ idUsuario, rol, nombre, fotoUrl, descripcion, ubicacion, verificado, paginaWeb, perros, telefono?, correo? }`. `perros` (pedidos a `Dogs`) son tarjetas `{ idPerro, nombre, fechaNacimiento, tamano, sexo, estado, fotoPrincipal, fechaPublicacion }`; si `Dogs` falla, `perros: []`. Teléfono y correo solo con sesión (RN-15). Una cuenta eliminada responde 404 (el administrador la ve). |
 | `POST /auth/users` | RF-26 | ADMINISTRADOR | Crea cuentas de persona, rescatista, refugio o administrador; rescatistas y refugios quedan verificados (RN-38) y reciben el enlace para definir su contraseña. Comprueba el correo como en el registro. |
 | `GET /auth/users` y `PUT /auth/users/{id}` | RF-27 | ADMINISTRADOR | Busca y edita datos, excepto correo, contraseña y tipo de cuenta. |
-| `DELETE /auth/users/{id}` y `POST /auth/users/{id}/restore` | RF-28 | ADMINISTRADOR | Baja o restauración lógica; no puede eliminarse a sí mismo ni dejar el sistema sin administradores (RN-11). |
+| `DELETE /auth/users/{id}` y `POST /auth/users/{id}/restore` | RF-28 | ADMINISTRADOR | Baja o restauración lógica (responden 200 con la cuenta); no puede eliminarse a sí mismo ni dejar el sistema sin administradores (RN-11). |
 
 ### 3.4. Operaciones internas que expone
 
@@ -217,18 +222,19 @@ Un perro se oculta cuando su publicador es dado de baja (RN-16). Como `Dogs` no 
 
 | Método y ruta | RF | Quién | Qué hace y reglas principales |
 |---|---|---|---|
-| `GET /dogs` | RF-01 | Público | Lista los perros disponibles en tarjetas y los filtra por raza, edad, tamaño, género, pelaje, color, esterilizado, fecha de publicación y nombre. Excluye los perros eliminados y los de cuentas dadas de baja (`publicador_eliminado`). |
+| `GET /dogs` | RF-01 | Público | Lista `{ items, total, pagina, limite }` de perros disponibles en tarjetas y los filtra por raza, edad, tamaño, género, pelaje, color, esterilizado, fecha de publicación y nombre. Excluye los perros eliminados y los de cuentas dadas de baja (`publicador_eliminado`). |
 | `GET /dogs/{id}` | RF-02, RF-29 | Público; ADMINISTRADOR ve también eliminados | Ficha con fotos, datos físicos, información médica y publicador (pedido a `Auth`). Un adoptado se muestra con «Adoptado»; un eliminado o de una cuenta dada de baja responde 404. |
 | `POST /dogs` | RF-19 | Registrado | Publica el perro como disponible: valida los datos (peso de 0,5 a 90 kg; fecha de nacimiento no futura ni de más de 20 años), raza y color activos y fotos validadas por su contenido. Si falla el almacenamiento, no queda nada incompleto (RNF-11). |
+| `POST /dogs/photos` | RF-19 | Registrado | Sube **una** foto (multipart, campo `file`) a `tmp/` y responde 201 `{ clave }`; el perro se crea o edita después con `fotos: [clave]` (de 1 a 5; en la edición, las claves nuevas y las finales que se conservan). La clave de `tmp/` caduca en 1 día. |
 | `POST /dogs/{id}/photos` | RF-19, RF-20 | Publicador | Sube **una foto por petición**; valida contenido, genera el nombre, quita metadatos (RNF-22). |
 | `PUT /dogs/{id}` | RF-20 | Publicador (el administrador no edita perros ajenos) | Edita los datos del perro. |
-| `DELETE /dogs/{id}` | RF-21, RF-29 | Publicador o ADMINISTRADOR | Pide confirmación; marca el perro como eliminado y rechaza sus solicitudes pendientes (flujo F5). Un administrador no avisa al publicador. |
+| `DELETE /dogs/{id}` | RF-21, RF-29 | Publicador o ADMINISTRADOR | Pide confirmación; marca el perro como eliminado y rechaza sus solicitudes pendientes (flujo F5). Un administrador no avisa al publicador. Responde 204. |
 | `GET /dogs/mine` | RF-32 | Registrado | «Mis perros»: disponibles y adoptados, del más reciente al más antiguo, con las acciones de editar, eliminar y cambiar de estado. |
-| `PUT /dogs/{id}/status` | RF-23 | Publicador | Marca adoptado o devuelve a disponible; al marcar adoptado rechaza las solicitudes pendientes (flujo F5). Al volver a disponible conserva la fecha de publicación y las solicitudes aceptadas. |
+| `PUT /dogs/{id}/status` | RF-23 | Publicador | Marca adoptado o devuelve a disponible; al marcar adoptado rechaza las solicitudes pendientes (flujo F5). Al volver a disponible conserva la fecha de publicación y las solicitudes aceptadas. Cuerpo `{ estado }`; responde 200 `{ idPerro, estado }`. |
 | `PUT` y `DELETE /dogs/{id}/favorite` | RF-12 | Registrado | Marca o desmarca el favorito. |
 | `GET /dogs/favorites` | RF-33 | Registrado | Favoritos del último agregado al primero; incluye adoptados y excluye eliminados. |
 | `GET /dogs/catalogs/breeds` y `/colors` | RF-19, RF-30 | Público | Lista los valores activos (el administrador ve todos). |
-| `POST`, `PUT` y `DELETE` en `/dogs/catalogs/breeds` y `/colors` | RF-30 | ADMINISTRADOR | Agrega, renombra, activa, desactiva o elimina valores; sin nombres repetidos; un valor en uso no se elimina. |
+| `POST`, `PUT` y `DELETE` en `/dogs/catalogs/breeds` y `/colors` | RF-30 | ADMINISTRADOR | Agrega, renombra, activa, desactiva o elimina valores; sin nombres repetidos (409 «El valor ya existe»); un valor en uso no se elimina (409). Los valores se devuelven como `{ id, nombre, activo, enUso }`. |
 
 ### 4.4. Operaciones internas que expone
 
@@ -286,10 +292,10 @@ Es dueño de **las solicitudes que alguien resuelve**: las de adopción (el adop
 
 | Método y ruta | RF | Quién | Qué hace y reglas principales |
 |---|---|---|---|
-| `POST /requests/adoptions` | RF-16 | Adoptante | Con el id del perro y confirmación, crea una solicitud pendiente con el mensaje (nombre, teléfono vigente y enlace al perfil). El perro debe estar disponible y no ser propio; el solicitante no es REFUGIO y no tiene otra pendiente para ese perro. |
-| `GET /requests/adoptions/mine` | RF-17 | Adoptante | Historial con perro, fecha y estado. |
+| `POST /requests/adoptions` | RF-16 | Adoptante | Con `{ idPerro, confirmacion: true }`, responde 201 y crea una solicitud pendiente con el mensaje (nombre, teléfono vigente y enlace al perfil). El perro debe estar disponible y no ser propio; el solicitante no es REFUGIO y no tiene otra pendiente para ese perro. |
+| `GET /requests/adoptions/mine` | RF-17 | Adoptante | Arreglo `{ idSolicitud, estado, fechaSolicitud, mensaje, perro: { idPerro, nombre, fotoPrincipal, estado?, eliminado } }`, la más reciente primero (`eliminado: true`: mostrar el nombre sin enlace). |
 | `POST /requests/adoptions/{id}/cancel` | RF-18 | Adoptante | Cancela una solicitud propia pendiente; si no lo está: «La solicitud ya no está pendiente y no puede cancelarse». |
-| `GET /requests/adoptions/received` | RF-22 | Publicador | Solicitudes de sus perros con mensaje, nombre, foto y contacto del interesado (las encuentra por el `id_publicador` guardado en la solicitud y obtiene los datos de los solicitantes de `Auth` y de los perros de `Dogs`, en lote). |
+| `GET /requests/adoptions/received` | RF-22 | Publicador | Solicitudes de sus perros con mensaje, nombre, foto y contacto del interesado Mismo arreglo más `solicitante: { idUsuario, nombre, fotoUrl, telefono, correo, eliminado }` (las encuentra por el `id_publicador` guardado en la solicitud y obtiene los datos de los solicitantes de `Auth` y de los perros de `Dogs`, en lote). |
 | `POST /requests/adoptions/{id}/accept` y `/reject` | RF-22 | Publicador del perro | Solo si está pendiente. Al aceptar, el perro pasa a adoptado y las demás pendientes se rechazan (flujo F4). Al rechazar, solo cambia esa solicitud. Sin comentario ni notificación. |
 
 ### 5.4. Operaciones públicas: módulo de verificación
@@ -297,8 +303,10 @@ Es dueño de **las solicitudes que alguien resuelve**: las de adopción (el adop
 | Método y ruta | RF | Quién | Qué hace y reglas principales |
 |---|---|---|---|
 | `POST /requests/verifications/shelter` | RF-06 | Visitante | Valida el formulario del refugio, que el correo no pertenezca a una cuenta (`Auth`) ni tenga otra solicitud pendiente, guarda la foto por el adaptador (si falla, no registra) y crea la solicitud pendiente **sin crear cuenta ni pedir contraseña**. |
+| `POST /requests/verifications/shelter/photo` | RF-06 | Visitante | Foto opcional del refugio: multipart (campo `foto`), máx. 2 MB, JPEG, PNG o WebP; responde 201 `{ clave }` para enviarla como `fotoClave` en el formulario. |
 | `POST /requests/verifications/rescuer` | RF-24 | Solo MIEMBRO | Crea la solicitud pendiente. «Ya tienes una solicitud de verificación pendiente»; tras un rechazo, espera de 5 minutos: «Podrás enviar una nueva solicitud en unos minutos». Mientras está pendiente la persona sigue publicando y adoptando. |
-| `GET /requests/verifications` | RF-25 | ADMINISTRADOR | Lista las solicitudes pendientes. |
+| `GET /requests/verifications/mine` | RF-24 | Registrado | `{ solicitud: null }` o `{ solicitud: { idSolicitud, tipo, estado, fechaSolicitud, fechaResolucion?, puedeSolicitarEn } }`: su última solicitud de rescatista, para mostrar el estado y la espera de 5 minutos. |
+| `GET /requests/verifications` | RF-25 | ADMINISTRADOR | Lista las solicitudes pendientes, la más antigua primero: `{ idSolicitud, tipo, estado, fechaSolicitud, nombre, correo, telefono?, ubicacion?, descripcion?, paginaWeb?, fechaCreacion?, fotoUrl? }`. |
 | `POST /requests/verifications/{id}/approve` | RF-25 | ADMINISTRADOR | Rescatista: cambia el rol a RESCATISTA. Refugio: crea la cuenta (flujo F2). Solo si está pendiente: «La solicitud ya fue resuelta». |
 | `POST /requests/verifications/{id}/reject` | RF-25 | ADMINISTRADOR | Rechaza sin motivo y envía el aviso por correo; en refugio borra correo y datos. El refugio puede reenviar de inmediato. |
 
@@ -351,7 +359,7 @@ Es dueño del **test de estilo de vida y de las recomendaciones**. Guarda las re
 | `GET /recommendation/test` | RF-13 | Adoptante | Devuelve las respuestas guardadas del propio usuario. Nadie más las ve, ni el administrador (RN-41). |
 | `PUT /recommendation/test` | RF-13, RF-15 | Adoptante | Valida las respuestas obligatorias y guarda o reemplaza el test. El aviso de privacidad se muestra antes de empezar. Los refugios no realizan el test (RN-42). |
 | `DELETE /recommendation/test` | RF-15 | Adoptante | Con confirmación, borra el test de forma definitiva. |
-| `GET /recommendation/recommendations` | RF-14 | Adoptante | Genera 6 recomendaciones (flujo F8). Sin test, indica que debe realizarlo. |
+| `GET /recommendation/recommendations` | RF-14 | Adoptante | Genera 6 recomendaciones (flujo F8) y responde `{ recomendaciones: [{ perro: { idPerro, nombre, fechaNacimiento, tamano, sexo, estado, fotoPrincipal }, porQueEncaja, loQueDebesSaber }], fuente: "ia" \| "respaldo", mensaje? }` (`mensaje` solo si no hay candidatos, MSG-REC-03). Sin test, 404 «Realiza el test para recibir recomendaciones.». |
 
 ### 6.4. Operaciones internas que expone
 
