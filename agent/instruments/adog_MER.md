@@ -213,9 +213,10 @@ Las relaciones del diagrama que cruzan de una base a otra se tratan como **refer
 
 Como los usuarios y los perros nunca se borran físicamente (RNF-10), estas referencias no quedan huérfanas.
 
-**Datos replicados (decisión de diseño):** dos datos se copian entre bases para no acoplar los servicios en cada consulta:
+**Datos replicados (decisión de diseño):** unos pocos datos se copian entre bases para no acoplar los servicios en cada consulta:
 - `SOLICITUD_ADOPCION.id_publicador`: copia inmutable del publicador del perro, tomada al crear la solicitud (el publicador de un perro no cambia). Permite que `Requests` liste las solicitudes recibidas por un publicador y las rechace cuando se da de baja su cuenta, sin consultar a `Dogs`.
-- `PERRO.publicador_eliminado`: marca que `Auth` actualiza (mediante la llamada de baja o de restauración de cuenta) cuando se elimina o restaura al publicador. Permite que `Dogs` oculte los perros de una cuenta eliminada sin consultar a `Auth` en cada listado.
+- `PERRO.publicador_eliminado`: marca que `Dogs` actualiza al consumir los eventos `CuentaEliminada` y `CuentaRestaurada` de `Auth`. Permite que `Dogs` oculte los perros de una cuenta eliminada sin consultar a `Auth` en cada listado.
+- Nombre del perro en la solicitud de adopción: copia tomada al crearla, para mostrar el historial aunque el perro se elimine (RN-34).
 
 ---
 

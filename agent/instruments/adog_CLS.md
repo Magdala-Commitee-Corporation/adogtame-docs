@@ -452,7 +452,7 @@ Como no se usarán clases reales, las operaciones de las clases más importantes
 
 ### 5.5. Llamadas entre microservicios
 
-Las consultas son funciones del cliente interno de la librería compartida (síncronas, con *timeout*). Las escrituras que cruzan servicios son **eventos** publicados con el patrón *outbox* y consumidos desde colas SQS, con clave de idempotencia; la única escritura síncrona es `crearCuentaRefugio`. Los nombres son orientativos y los contratos se fijan en el incremento de cimientos (`adog_ARCH.md` §3.2 y §4, `adog_MS.md` §7).
+Las consultas son funciones del cliente interno de la librería compartida (síncronas, con *timeout*). Las escrituras que cruzan servicios son **eventos** publicados con el patrón *outbox* en Amazon SNS y entregados directo a la función Lambda consumidora (sin colas; los fallos van a una DLQ en SQS), con consumidores idempotentes; la única escritura síncrona es `crearCuentaRefugio`. Los nombres son orientativos y los contratos se fijan en el incremento de cimientos (`adog_ARCH.md` §3.2 y §4, `adog_MS.md` §7).
 
 | Función | Servicio que la expone | La usa | Entradas | Salida | Reglas principales |
 |---|---|---|---|---|---|
@@ -463,7 +463,7 @@ Las consultas son funciones del cliente interno de la librería compartida (sín
 | `existeSolicitudRefugioPendiente` | `Requests` | `Auth` | correo | verdadero o falso | Sin distinguir mayúsculas; reserva el correo en registro, creación de usuarios y cambio de correo. |
 | `cambiarRol` (evento `RescatistaAprobado`) | `Auth` | `Requests` | id de usuario, rol, id de solicitud | usuario actualizado | Idempotente por id de solicitud; solo de MIEMBRO a RESCATISTA. |
 | `crearCuentaRefugio` | `Auth` | `Requests` | datos del refugio, correo, id de solicitud | cuenta creada con su enlace para definir contraseña | Idempotente por id de solicitud; correo confirmado, sin contraseña, rol REFUGIO. |
-| `consultarPerro` | `Dogs` | `Requests`, `Recommendation` | ids de perro, en lote (o criterios y límite, para candidatos) | datos y estado de los perros (o lista de candidatos) | No devuelve eliminados ni de cuentas eliminadas (404, RNF-07). |
+| `consultarPerros` / `candidatos` | `Dogs` | `Requests`, `Recommendation` | ids de perro, en lote (o criterios y límite, para candidatos) | datos y estado de los perros (o lista de candidatos) | No devuelve eliminados ni de cuentas eliminadas (404, RNF-07). |
 | `marcarAdoptado` (evento `AdopcionAceptada`) | `Dogs` | `Requests` | id de perro, id de solicitud | perro adoptado | Idempotente por id de solicitud; publica `PerroAdoptado`, que `Requests` procesa sin efecto. |
 | `rechazarPendientesDelPerro` (eventos `PerroAdoptado` / `PerroEliminado`) | `Requests` | `Dogs` | id de perro, motivo (adoptado o eliminado) | cantidad rechazada | Idempotente; sin motivo ni aviso al adoptante. |
 | `darBajaCuenta` / `restaurarCuenta` (eventos `CuentaEliminada` / `CuentaRestaurada`) | `Dogs`, `Requests`, `Recommendation` | `Auth` | id de usuario, fecha del cambio | ok | `Dogs` activa o desactiva la marca `publicadorEliminado` de sus perros; `Requests` rechaza sus pendientes (por `idPublicador`, por solicitante y la de rescatista); `Recommendation` borra su test. Al restaurar no se reabren. Se ignoran eventos con fecha anterior al último cambio aplicado. |

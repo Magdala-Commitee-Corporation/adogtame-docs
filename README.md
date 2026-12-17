@@ -13,6 +13,7 @@ Este repositorio es la **fuente de verdad de la especificación** de Adogtame V2
 | `adog_MS.md` | Detalle de los 4 microservicios (`Auth`, `Dogs`, `Requests`, `Recommendation`), llamadas internas y flujos F1 a F8. |
 | `adog_CLS.md` | Modelo conceptual de funciones por paquete. |
 | `adog_REC.md` | Módulo de recomendación (fórmula, IA, plantillas). |
+| `adog_CICD.md` | Estrategia de CI/CD: ramas, workflows, *rulesets* y pruebas. |
 
 Regla general: si un documento derivado difiere del ERS, prevalece el ERS y el derivado debe actualizarse. Un cambio en un documento casi siempre obliga a revisar los que dependen de él (ver la cabecera «Derivado de» de cada archivo).
 

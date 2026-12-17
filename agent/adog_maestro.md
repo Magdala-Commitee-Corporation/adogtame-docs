@@ -59,7 +59,7 @@ Describe los datos que conserva el sistema: el diagrama de las 15 entidades con 
 
 **Archivo:** `adog_ARCH.md`
 
-Describe cómo se organiza el sistema: un backend de 4 microservicios (`Auth`, `Dogs`, `Requests` y `Recommendation`) en AWS serverless, con lógica funcional en TypeScript y despliegue independiente. Cada microservicio es dueño de sus datos y tiene su propia base de datos, con almacenamiento políglota (PostgreSQL en Aurora para `Auth` y `Dogs`, una base cada uno en un mismo cluster; DynamoDB para las sesiones de `Auth`, `Requests` y `Recommendation`). Incluye el diagrama de componentes, la responsabilidad y los requisitos de cada servicio, las consultas síncronas y los eventos entre ellos, el almacenamiento y sus consecuencias (referencias lógicas, datos replicados y consistencia), la sección de comunicación (consultas síncronas; escrituras entre servicios por eventos con SNS, SQS y *outbox*; correos por cola; recomendaciones síncronas con *timeout* y respaldo; tiempos límite; contrato de errores y trato con el frontend), las decisiones de diseño trazadas con los RNF, la estimación de costo, los controles de seguridad por capa y las decisiones tomadas en I0.2 e I0.4.
+Describe cómo se organiza el sistema: un backend de 4 microservicios (`Auth`, `Dogs`, `Requests` y `Recommendation`) en AWS serverless, con lógica funcional en TypeScript y despliegue independiente. Cada microservicio es dueño de sus datos y tiene su propia base de datos, con almacenamiento políglota (PostgreSQL en Aurora para `Auth` y `Dogs`, una base cada uno en un mismo cluster; DynamoDB para las sesiones de `Auth`, `Requests` y `Recommendation`). Incluye el diagrama de componentes, la responsabilidad y los requisitos de cada servicio, las consultas síncronas y los eventos entre ellos, el almacenamiento y sus consecuencias (referencias lógicas, datos replicados y consistencia), la sección de comunicación (consultas síncronas; escrituras entre servicios por eventos con SNS directo a Lambda, *outbox* y una DLQ en SQS para los fallos; correos por evento; recomendaciones síncronas con *timeout* y respaldo; tiempos límite; contrato de errores y trato con el frontend), las decisiones de diseño trazadas con los RNF, la estimación de costo, los controles de seguridad por capa y las decisiones tomadas en I0.2 e I0.4.
 
 ### 3.3. Clases
 
@@ -73,6 +73,12 @@ Presenta el modelo conceptual preliminar del servidor en tres diagramas de clase
 **Archivo:** `adog_MS.md`
 
 Describe cada uno de los 4 microservicios (`Auth`, `Dogs`, `Requests` y `Recommendation`): su propósito y límites, los datos que posee y su almacenamiento (tablas, claves e índices propuestos), las operaciones públicas con su ruta, requisito, rol autorizado y reglas, las operaciones internas que expone, las llamadas que realiza, los adaptadores que usa y las pruebas clave. Incluye las convenciones comunes (identidad de la petición, contrato de errores y llamadas internas), el catálogo de llamadas entre servicios, los flujos que cruzan servicios con su manejo de fallos (aprobación de refugio y de rescatista, aceptación de solicitudes, baja de cuentas y generación de recomendaciones), las decisiones abiertas y la trazabilidad con los requisitos funcionales.
+
+### 3.5. CI/CD
+
+**Archivo:** `adog_CICD.md`
+
+Define la integración y el despliegue continuos: las ramas (`feature/*` → `dev` → `testing` → `main`) y lo que valida cada paso, los workflows `ci.yml` y `cd.yml`, los secretos y variables, los *rulesets*, el contrato de comandos y pruebas de cada microservicio y el orden de adopción a partir del piloto `adogtame-recommendation-ms`.
 
 ## 4. Planificación
 

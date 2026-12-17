@@ -8,7 +8,7 @@
 
 ## 1. Resumen y estilo arquitectónico
 
-- **Estilo:** aplicación web desplegada en **AWS serverless** (RNF-18) con un backend de **4 microservicios**: `Auth`, `Dogs`, `Requests` y `Recommendation`. Cada uno son funciones AWS Lambda con **despliegue propio e independiente**, detrás de una API REST común. El código de las funciones vive en el repositorio de su servicio y cada repositorio se despliega solo con SST (la integración continua despliega a `dev` en cada *push* a la rama `dev`); `adogtame-infra` es dueño de los recursos compartidos del borde: el `Router` de CloudFront, el *bucket* de fotos, los temas SNS, el cluster de Aurora, SES y las operaciones (presupuestos y alarmas). La aplicación web (frontend) no es un microservicio.
+- **Estilo:** aplicación web desplegada en **AWS serverless** (RNF-18) con un backend de **4 microservicios**: `Auth`, `Dogs`, `Requests` y `Recommendation`. Cada uno son funciones AWS Lambda con **despliegue propio e independiente**, detrás de una API REST común. El código de las funciones vive en el repositorio de su servicio y cada repositorio se despliega solo con SST (la integración continua despliega a `dev` en cada *push* a la rama `dev`, con la estrategia de `adog_CICD.md`); `adogtame-infra` es dueño de los recursos compartidos del borde: el `Router` de CloudFront, el *bucket* de fotos, los temas SNS, el cluster de Aurora, SES y las operaciones (rol de despliegue de GitHub, presupuesto y alarmas). La aplicación web (frontend) no es un microservicio.
 - **Propiedad de los datos (base de datos por servicio):** cada microservicio es **dueño de sus datos**: tiene su propia base de datos y es el único que la lee y escribe. Ningún servicio accede a la base de otro; lo que necesita lo pide por su API. **No hay claves foráneas, JOIN ni transacciones entre servicios.** El almacenamiento es **políglota**, con el motor que mejor encaja con cada servicio y con el menor costo: `Dogs` y `Auth` usan bases **relacionales** (PostgreSQL), cada una con su propia base de datos dentro de **un mismo cluster** de Amazon Aurora Serverless; `Auth` guarda además sus sesiones y enlaces de correo en una tabla de **Amazon DynamoDB** por su expiración automática. `Requests` y `Recommendation` usan tablas de DynamoDB (bajo demanda, con cobro por uso). El acceso se controla con permisos IAM por servicio (DynamoDB y Data API). El cluster es solo la infraestructura que aloja las bases `auth` y `dogs`: **ningún servicio lee ni escribe la base del otro**.
 - **Comunicación mixta:** las **consultas** entre servicios son síncronas, con límite de tiempo; las **escrituras que cruzan servicios** viajan como **eventos** por Amazon SNS (con suscripción directa de Lambda y una DLQ en SQS), publicados con el patrón *outbox* (sección 4).
 - **Lenguaje y paradigma:** TypeScript en cliente y servidor. El servidor usa **programación funcional**: **no se implementan clases reales**; el comportamiento son funciones que reciben datos y devuelven datos (las «clases» de `adog_CLS.md` son un modelo conceptual y sus operaciones se implementan como funciones).
@@ -125,7 +125,7 @@ flowchart TB
     APIGW -.->|registros y métricas| CW
 ```
 
-Las flechas punteadas entre microservicios son consultas síncronas internas; las flechas gruesas son eventos que pasan por SNS y llegan directo a la función consumidora (sección 4). Todos los servicios, además, validan la sesión contra `Auth` mediante el autorizador de API Gateway.
+Las flechas punteadas entre microservicios son consultas síncronas internas; las flechas gruesas son eventos que pasan por SNS y llegan directo a la función consumidora (sección 4). Todos los servicios, además, validan la sesión mediante el autorizador de API Gateway, una función de `Auth` que lee la tabla de sesiones.
 
 ---
 
@@ -136,7 +136,7 @@ Cada microservicio agrupa los casos de uso de un dominio. Todos validan y saniti
 | Componente | Responsabilidad | Observación de diseño |
 |---|---|---|
 | APIs HTTP (API Gateway) | Exponen cada microservicio por HTTPS, ejecutan el autorizador de sesión y limitan el tráfico. | Una API por microservicio, con dominio propio; CloudFront las reúne en `/api/<servicio>`. |
-| Microservicios (Lambda) | Ejecutan las reglas de cada dominio. | Funciones TypeScript sin estado; despliegue independiente; base de datos propia. |
+| Microservicios (Lambda) | Ejecutan las reglas de cada dominio. | Funciones TypeScript sin estado, en grupos según su entrada: la API, `Events` (todos) e `Internal` (`Auth`, `Dogs` y `Requests`); `Auth` tiene además el autorizador de sesión. Despliegue independiente y base de datos propia. |
 | Mensajería (SNS) | Lleva los eventos de las escrituras que cruzan servicios. | Un tema SNS por servicio que publica; cada consumidor es una función Lambda suscrita directamente al tema, con filtro por tipo de evento, reintentos asíncronos de Lambda y una cola SQS de fallos (DLQ) sin consumidor. |
 | Librería compartida | Adaptadores (S3, SES, IA), cliente interno, contrato de errores, validación y sanitización. | No es un servicio; se incluye en cada despliegue. Cambiar de proveedor no toca la lógica de negocio (RNF-13). |
 | Bases de datos (una por servicio) | PostgreSQL en Aurora Serverless para `Auth` y `Dogs` (una base cada uno en el mismo cluster); tablas DynamoDB para las sesiones de `Auth`, `Requests` y `Recommendation`. Entre ellas se reparten las 15 entidades del MER. | Cada servicio es dueño de su base; sin FK, JOIN ni transacciones entre bases; borrado lógico. |
@@ -159,7 +159,7 @@ Cada microservicio agrupa los casos de uso de un dominio. Todos validan y saniti
 
 | Origen | Destino | Para qué | Modo |
 |---|---|---|---|
-| Todos (por el autorizador) | `Auth` | Validar la sesión y obtener el usuario y su rol en cada petición. | Consulta síncrona |
+| Todos (por el autorizador) | `Auth` | Validar la sesión y obtener el usuario y su rol en cada petición. El autorizador es una función de `Auth` que solo lee la tabla de sesiones. | Autorizador de API Gateway |
 | `Requests` (verificación) | `Auth` | Comprobar que un correo no pertenece a una cuenta. | Consulta síncrona |
 | `Requests` (verificación) | `Auth` | Crear la cuenta del refugio al aprobar (flujo F2). | Escritura síncrona idempotente |
 | `Requests` (verificación) | `Auth` | Cambiar el rol a RESCATISTA al aprobar. | Evento `RescatistaAprobado` |
@@ -191,7 +191,7 @@ Reglas de estas llamadas:
 
 | Componente | Responsabilidad | Requisitos |
 |---|---|---|
-| Amazon CloudFront | Punto de entrada HTTPS; sirve los archivos de la aplicación (S3 sitio estático) y las fotos públicas (S3 fotos), y envía cada ruta `/api/<servicio>` a la API de ese microservicio, de modo que la aplicación y las APIs comparten dominio. Se define con el componente `Router` de SST. Aplica la política de seguridad de contenido (CSP). | RNF-05, RNF-21 |
+| Amazon CloudFront | Punto de entrada HTTPS; sirve los archivos de la aplicación (S3 sitio estático) y las fotos públicas (S3 fotos), y envía cada ruta `/api/<servicio>` a la API de ese microservicio, de modo que la aplicación y las APIs comparten dominio. Se define con el componente `Router` de SST; las respuestas de error no se guardan en caché (TTL 0). La política de seguridad de contenido (CSP, RNF-21) **aún no está configurada**. | RNF-05, RNF-21 |
 | Amazon S3 (sitio estático) | Aloja la aplicación compilada. | RNF-18 |
 | AWS WAF | Asociado a CloudFront. Bloquea IP con más de 500 peticiones en 5 minutos y aplica reglas administradas contra ataques comunes. Las IP bloqueadas por tasa reciben **429**; las peticiones que bloquean las reglas administradas reciben 403. Se activa solo en la etapa `prod`. **Hoy está desactivado** para mantener el costo en cero mientras no se revise el despliegue (unos USD 9 al mes); se probó en `prod` el 22 de noviembre de 2026 y se vuelve a activar cambiando `ENABLE_WAF` en `adogtame-infra`. Mientras tanto, la limitación de API Gateway sigue activa en todas las etapas. | RNF-23 |
 | Amazon API Gateway | Una API HTTP por microservicio (`<servicio>-api.<dominio>`). No admite WAF directo; por eso el WAF va en CloudFront. Cada API limita el tráfico a 50 peticiones por segundo (ráfagas de 100) y responde 429 al exceder, en todas las etapas, y ejecuta el autorizador de sesión. | RNF-23 |
@@ -216,7 +216,7 @@ Cada microservicio posee su base de datos. El modelo conceptual de `adog_MER.md`
 |---|---|---|---|---|
 | `Dogs` | PostgreSQL en Amazon Aurora Serverless v2 (**relacional**, base `dogs`), con Data API y pausa automática | `PERRO`, `FOTO_PERRO`, `RAZA`, `COLOR`, `FAVORITO` | Listados con 9 filtros combinables, integridad entre perros, fotos y catálogos. | RNF-01, RNF-10, RNF-18, RNF-20 |
 | `Auth` | PostgreSQL en el mismo cluster de Aurora (**relacional**, base `auth`) | `USUARIO`, `ROL`, `USUARIO_ROL`, `PERSONA`, `REFUGIO` | Integridad entre cuenta, rol y perfil (claves foráneas, `UNIQUE` del correo, `CHECK`); la asignatura pide el modelo de identidad en una base relacional. | RNF-03, RNF-10, RNF-20 |
-| `Auth` (sesiones) | Amazon DynamoDB (bajo demanda), tabla `auth-sessions` | `TOKEN_CORREO`, `SESION` | Acceso por hash, expiración automática con TTL y sin despertar la base relacional para validar cada sesión. | RNF-06, RNF-25 |
+| `Auth` (sesiones) | Amazon DynamoDB (bajo demanda), tabla `Sessions` | `TOKEN_CORREO`, `SESION` | Acceso por hash, expiración automática con TTL y sin despertar la base relacional para validar cada sesión. | RNF-06, RNF-25 |
 | `Requests` | Amazon DynamoDB (bajo demanda) | `SOLICITUD_ADOPCION`, `SOLICITUD_VERIFICACION` | Accesos por solicitante, publicador, perro y estado; unicidad de pendientes con escrituras condicionales. | RNF-10, RNF-11 |
 | `Recommendation` | Amazon DynamoDB (bajo demanda) | `PERFIL_ADOPTANTE` | Un registro por persona. | RNF-10, RNF-18 |
 | Fotos | Amazon S3 | Archivos de las fotos de perros, de perfil y de solicitudes de refugio; cada base guarda solo la clave de almacenamiento. | Almacenamiento de objetos. | RNF-22 |
@@ -238,7 +238,7 @@ Consecuencias de que cada servicio sea dueño de sus datos:
 | Componente | Responsabilidad | Requisitos |
 |---|---|---|
 | Amazon CloudWatch | Registros y métricas de API Gateway y de las funciones. Los registros no contienen contraseñas, tokens ni teléfonos o correos completos. | RNF-08 |
-| AWS Budgets | Alertas por correo al 50 %, 80 % y 100 % del presupuesto mensual de AWS, fijado en **USD 20** (estimación en la sección 5.1). | RNF-24 |
+| AWS Budgets y alarmas de CloudWatch | Alertas al 50 %, 80 % y 100 % del presupuesto mensual de AWS, configurado en **USD 15** (estimación en la sección 5.1), y alarmas por errores de Lambda, *throttles* y mensajes en las DLQ de `dev`. Todo avisa a un tema SNS; el correo del equipo se suscribe con un parámetro de SSM. | RNF-24 |
 
 ---
 
@@ -253,14 +253,14 @@ Consecuencias de que cada servicio sea dueño de sus datos:
 
 ### 4.2. Eventos: SNS directo a Lambda y *outbox*
 
-- **Temas y consumidores (SNS → Lambda directo, sin colas):** cada servicio que publica tiene **un tema SNS** (`Auth`, `Dogs` y `Requests`), definido en `adogtame-infra` para que ningún microservicio dependa del despliegue de otro; su ARN se publica en SSM. Cada servicio que consume tiene **una función `Events` suscrita directamente a los temas** que le interesan, con un **filtro por tipo de evento**. **No hay colas SQS consumidoras ni *event source mappings***: un mapeo de SQS sondea de forma continua y tiene costo en reposo, mientras que una suscripción SNS → Lambda no cuesta nada si no hay eventos. SNS invoca la función de forma asíncrona; **Lambda reintenta dos veces** y, agotados los intentos, envía el evento a una **cola SQS de fallos (DLQ) sin consumidor** (no cuesta mientras está vacía; una alarma avisa si recibe mensajes). Se definen en SST con la ayuda `suscribirFuncionASns` de `@adogtame/shared/sst`, que crea la función, la DLQ, la configuración asíncrona (`FunctionEventInvokeConfig`) y las suscripciones con filtro. El consumidor de la librería compartida acepta eventos de SNS (`Records[].Sns`) y de SQS.
-- ***Outbox* en DynamoDB** (`Requests`): el cambio y el registro del evento se guardan en la **misma transacción** (`TransactWriteItems`). DynamoDB Streams entrega los registros nuevos del *outbox* a una función que los publica en SNS.
-- ***Outbox* en PostgreSQL** (`Auth` y `Dogs`): una tabla `outbox` se escribe en la **misma transacción** que el cambio. La función publica el evento justo después de confirmar la transacción y lo marca como enviado. Si la publicación falla, el evento queda pendiente y **la siguiente invocación del servicio que use la base** lo reenvía antes de responder (con un límite por invocación). No hay tarea programada: una tarea periódica despertaría la base pausada (unos USD 3 a 4 al mes por cada una). A cambio, un evento pendiente puede tardar hasta la siguiente petición en salir.
-- **Contenido de un evento:** identificador único, tipo, fecha del cambio, identificador de la entidad, clave de idempotencia, identificador de petición y los datos mínimos para aplicarlo.
-- **Entrega al menos una vez:** SNS y los reintentos de Lambda pueden entregar un evento más de una vez, por lo que **todo consumidor es idempotente** (clave de idempotencia, como el id de la solicitud o del usuario).
-- **Sin orden garantizado:** los eventos pueden llegar desordenados (por ejemplo, `CuentaRestaurada` antes que `CuentaEliminada`). El consumidor compara la fecha del cambio con la última que aplicó a esa entidad e ignora los eventos más antiguos.
+- **Temas y consumidores (SNS → Lambda directo, sin colas):** cada servicio que publica tiene **un tema SNS** (`Auth`, `Dogs` y `Requests`), definido en `adogtame-infra` para que ningún microservicio dependa del despliegue de otro; su ARN se publica en SSM. Cada servicio que consume tiene **una función `Events` suscrita directamente a los temas** que le interesan, con un **filtro por tipo de evento**. **No hay colas SQS consumidoras ni *event source mappings***: un mapeo de SQS sondea de forma continua y tiene costo en reposo, mientras que una suscripción SNS → Lambda no cuesta nada si no hay eventos. SNS invoca la función de forma asíncrona; **Lambda reintenta dos veces** y, agotados los intentos (o cumplida 1 hora), envía el evento a una **cola SQS de fallos (DLQ) sin consumidor** (no cuesta mientras está vacía; una alarma avisa si recibe mensajes). Se definen en SST con la ayuda `suscribirFuncionASns` de `@adogtame/shared/sst`, que crea la función, la DLQ, la configuración asíncrona (`FunctionEventInvokeConfig`) y las suscripciones con filtro.
+- ***Outbox* en DynamoDB** (`Requests`): el cambio y el evento se guardan en la **misma transacción** (`TransactWriteItems`), en la misma tabla. **No usa DynamoDB Streams ni tareas programadas**: después de cada petición de la API, la propia función publica los pendientes (hasta 10, el más antiguo primero), que encuentra en un índice disperso, y los marca como enviados. Si la publicación falla, los reenvía la siguiente petición. Cada elemento del *outbox* expira a los 7 días.
+- ***Outbox* en PostgreSQL** (`Auth` y `Dogs`): una tabla `outbox` se escribe en la **misma transacción** que el cambio. La función publica los pendientes (hasta 10) al terminar la petición que usó la base y los marca como enviados; también lo hacen `Internal` de `Auth` tras `crearCuentaRefugio` y `Events` de `Dogs` tras cada lote. Si la publicación falla, el evento queda pendiente y **la siguiente invocación que publique** lo reenvía. No hay tarea programada: una tarea periódica despertaría la base pausada (unos USD 3 a 4 al mes por cada una). A cambio, un evento pendiente puede tardar hasta la siguiente petición en salir.
+- **Contenido de un evento:** `{ idEvento, tipo, fecha, datos }`, con los datos mínimos para aplicarlo; `tipo` viaja además como atributo del mensaje para el filtro. Los esquemas están en `@adogtame/shared/contracts`.
+- **Entrega al menos una vez:** SNS y los reintentos de Lambda pueden entregar un evento más de una vez, por lo que **todo consumidor es idempotente**. Los ya procesados se recuerdan por `idEvento`: `Auth` y `Requests` en DynamoDB y `Dogs` en la tabla `evento_procesado`; en `Recommendation`, borrar dos veces el test no tiene efecto.
+- **Sin orden garantizado:** los eventos pueden llegar desordenados (por ejemplo, `CuentaRestaurada` antes que `CuentaEliminada`). En los eventos de cuenta, `Dogs` y `Requests` ignoran el que es más antiguo que el último aplicado a esa cuenta, y `Recommendation` conserva un test guardado después del cambio. Para un perro adoptado o eliminado, `Requests` solo rechaza las solicitudes creadas antes del evento.
 - **Consistencia eventual:** entre la publicación y el consumo pasa un intervalo corto (normalmente segundos). Por ejemplo, al aceptar una adopción, el perro puede verse disponible un momento más; una solicitud que entre en ese intervalo queda rechazada al procesarse `PerroAdoptado`.
-- **Correos:** cada servicio guarda el dato (token o resultado) junto con un evento de correo en su *outbox*; su propio consumidor envía el correo por SES. Si SES falla, Lambda reintenta y, agotados los intentos, el evento queda en la DLQ; el dato nunca se pierde (RNF-11). En `dev`, SES está en *sandbox* y el consumidor además registra el enlace en CloudWatch.
+- **Correos:** cada servicio guarda el cambio junto con un evento de correo en su *outbox* (`Auth`, además, el hash del enlace en la tabla de sesiones); su propio consumidor envía el correo por SES. Si SES falla, Lambda reintenta y, agotados los intentos, el evento queda en la DLQ; el dato nunca se pierde (RNF-11). En `dev`, SES está en *sandbox* y el consumidor además registra el enlace en CloudWatch.
 
 | Evento | Lo publica | Lo consumen | Efecto |
 |---|---|---|---|
@@ -274,8 +274,8 @@ Consecuencias de que cada servicio sea dueño de sus datos:
 ### 4.3. Consultas entre microservicios
 
 - **Cliente interno** en la librería compartida, que concentra *timeout*, reintentos, identificador de petición y propagación de la identidad. Así puede cambiarse el transporte sin tocar el negocio (en la línea de RNF-13).
-- **Transporte:** invocación directa de Lambda en modo síncrono (con permisos IAM, sin pasar por WAF ni API Gateway). El servicio llamado valida que el llamante sea otro servicio de Adogtame.
-- **Reintento acotado** solo en operaciones seguras de repetir.
+- **Transporte:** invocación directa de Lambda en modo síncrono (con permisos IAM, sin pasar por WAF ni API Gateway). Solo pueden invocar esa función los servicios a los que se les dio el permiso IAM; además, el servicio llamado valida que el campo `caller` sea un servicio de Adogtame.
+- **Un reintento** solo en las operaciones de lectura.
 - **Profundidad máxima de dos saltos** y datos de otros dominios pedidos **en lote**, para no acumular *cold starts* frente a los topes de RNF-01.
 
 ### 4.4. Tiempos límite
@@ -296,7 +296,7 @@ Los límites se fijan al máximo que permite AWS. Cada nivel queda por debajo de
 - API REST en JSON por la ruta `/api/<servicio>` de CloudFront. **El frontend nunca orquesta entre servicios**: cada servicio compone lo que necesita de los demás (por ejemplo, `Dogs` pide los datos del publicador a `Auth`).
 - **Contrato de errores único** (código y mensaje en español), que incluye los casos de RNF-07 (404 idéntico para recursos inexistentes o eliminados) y RNF-23 (429).
 - **Estados de carga:** indicador de carga, *timeout* y cancelación en el cliente, y reintento automático solo en consultas. Esto cubre el *cold start* de hasta 8 s (RNF-01).
-- **Sesión:** viaja en una ***cookie* HttpOnly, Secure y SameSite=Strict**, que el navegador envía sola porque la aplicación y la API comparten dominio. El autorizador la valida contra `Auth` en cada petición (RNF-25). Contra CSRF, además, los servicios comprueban la cabecera `Origin` en toda petición que cambia datos.
+- **Sesión:** viaja en una ***cookie* HttpOnly, Secure y SameSite=Strict**, que el navegador envía sola porque la aplicación y la API comparten dominio. El autorizador la valida en cada petición contra la tabla de sesiones de `Auth`, sin despertar Aurora (RNF-25). Contra CSRF, además, los servicios comprueban la cabecera `Origin` en toda petición que cambia datos.
 - **Fotos:** se suben **antes** de crear o editar el perro, **de una en una**, con una clave temporal. La función las valida por su contenido, les quita los metadatos (RNF-22) y las guarda bajo un prefijo temporal; al crear el perro se pasan las claves y `Dogs` las mueve a su ubicación final. Así un perro nunca existe sin fotos (1 a 5). Las fotos temporales sin usar se borran solas a las 24 horas con una regla del *bucket*.
 
 ---
@@ -314,6 +314,7 @@ Los límites se fijan al máximo que permite AWS. Cada nivel queda por debajo de
 | Todo el tráfico por HTTPS vía CloudFront y API Gateway | Cifrado de extremo a extremo con cliente y servicios externos. | RNF-05 |
 | WAF en CloudFront solo en producción, hoy desactivado; *throttling* de API Gateway en todas las etapas | Protección perimetral y limitación de tráfico (429) donde hay usuarios reales, sin pagar el WAF mientras el sistema no tenga uso real. | RNF-18, RNF-23 |
 | Autorización en cada servicio, no en el cliente | Ocultar opciones en la interfaz no es seguridad. | RNF-04 |
+| CI/CD con GitHub Actions y OIDC, ramas `dev` → `testing` → `main` y `testing` como filtro de calidad sin despliegue (`adog_CICD.md`) | Ningún secreto de AWS en GitHub y despliegue solo tras pasar las validaciones. | RNF-13, RNF-18 |
 | Sesiones y enlaces de correo de `Auth` en DynamoDB con `token_hash` y TTL | Permite cerrar por inactividad y en todos los dispositivos sin estado en el servidor; validar una sesión no despierta Aurora y la limpieza es gratuita. | RNF-25 |
 | Adaptadores para S3, SES e IA en una librería compartida | Cambiar de proveedor sin modificar el negocio. | RNF-13 |
 | Consultas síncronas; escrituras entre servicios por eventos (SNS → Lambda + *outbox*) | Una escritura que cruza servicios no depende de que el otro esté disponible en ese momento: Lambda reintenta, la DLQ guarda lo que falla y el *outbox* garantiza que el evento sale si el cambio se guardó. Sin colas consumidoras, no hay costo en reposo. | RNF-11 |
@@ -339,7 +340,7 @@ Las dos etapas viven en la misma cuenta de AWS (us-east-1). El objetivo es mante
 | Lambda, API Gateway, DynamoDB, SNS, SQS, S3, CloudFront, SES y CloudWatch | USD 0 a 1 (capa gratuita) | USD 0 a 1 |
 | **Total de la cuenta** | **menos de USD 1** | **unos USD 1 a 2** |
 
-El presupuesto mensual de AWS se fija en **USD 20** (RNF-24). La etapa `prod` no tiene cluster hasta que se necesite; con él suma lo mismo que `dev`. Lo que más mueve el costo es cuánto tiempo pasa la base despierta: cada vez que despierta corre al menos 5 minutos a 0,5 ACU, por eso no se programan tareas que la usen. Si se activa el WAF, suma unos USD 9. El Servicio de IA se paga aparte en Google, con su propio tope de USD 5 (RNF-18). Son valores aproximados que deben confirmarse en la calculadora de precios de AWS.
+El presupuesto mensual de AWS configurado en `adogtame-infra` es de **USD 15** (RNF-24; en I0.2 se había previsto USD 20). La etapa `prod` no tiene cluster hasta que se necesite; con él suma lo mismo que `dev`. Lo que más mueve el costo es cuánto tiempo pasa la base despierta: cada vez que despierta corre al menos 5 minutos a 0,5 ACU, por eso no se programan tareas que la usen. Si se activa el WAF, suma unos USD 9. El Servicio de IA se paga aparte en Google, con su propio tope de USD 5 (RNF-18): `Recommendation` cuenta las llamadas y usa el respaldo al llegar a 1 500 al mes. Son valores aproximados que deben confirmarse en la calculadora de precios de AWS.
 
 ---
 
@@ -347,7 +348,7 @@ El presupuesto mensual de AWS se fija en **USD 20** (RNF-24). La etapa `prod` no
 
 | Capa | Controles |
 |---|---|
-| Cliente | Escape de salida, sin HTML en campos, CSP sin scripts en línea (RNF-21). |
+| Cliente | Escape de salida y sin HTML en campos; CSP sin scripts en línea, pendiente de configurar (RNF-21). |
 | Perímetro | HTTPS, WAF en producción, *throttling* en todas las etapas (RNF-05, RNF-23). |
 | Negocio | Sesión en *cookie* HttpOnly, Secure y SameSite=Strict con comprobación de `Origin` contra CSRF (RNF-25), autorización por rol y propiedad, validación y sanitización, contraseñas con hash y sal, enlaces de un solo uso con caducidad, textos del usuario enviados a la IA como datos y no como instrucciones; las llamadas entre servicios solo se aceptan de otros servicios de Adogtame (RNF-03, RNF-04, RNF-06, RNF-19). |
 | Datos | Consultas parametrizadas u ORM (PostgreSQL) y expresiones con valores enlazados (DynamoDB), permisos IAM por servicio y una base de datos por servicio en PostgreSQL, borrado lógico, tokens y sesiones solo como hash (RNF-03, RNF-04, RNF-10, RNF-20). |
@@ -364,14 +365,14 @@ El presupuesto mensual de AWS se fija en **USD 20** (RNF-24). La etapa `prod` no
 | Transporte de la sesión | *Cookie* HttpOnly, Secure y SameSite=Strict, con comprobación de `Origin` (§4.5). |
 | Infraestructura como código | SST v4, un repositorio por servicio, etapas `dev` y `prod` (§1 y §8). |
 | Red de las bases PostgreSQL | Data API: ninguna función en VPC (§3.6). |
-| Costo de las bases y presupuesto | Un cluster de Aurora Serverless v2 a 0 ACU para `Auth` y `Dogs`, solo en `dev` por ahora; presupuesto de AWS de USD 20 al mes (§5.1; actualizado en I0.4). |
+| Costo de las bases y presupuesto | Un cluster de Aurora Serverless v2 a 0 ACU para `Auth` y `Dogs`, solo en `dev` por ahora; presupuesto de AWS al mes (§5.1; previsto en USD 20 y configurado en USD 15). |
 | WAF | Solo en la etapa `prod`; desactivado hasta que se necesite (§3.4). |
 | Servicio de IA | Google Gemini, modelo Flash-Lite estable vigente (§3.5). |
 | Comunicación entre servicios | Consultas síncronas; escrituras por eventos con SNS directo a Lambda, DLQ en SQS y *outbox* (§4). |
 | Tiempos límite y tamaño de foto | Tabla de la sección 4.4. |
 | Quién envía cada correo | `Auth` los enlaces; `Requests` los resultados de verificación (§3.5). |
 
-Queda pendiente el diseño detallado de claves e índices de DynamoDB de `Requests` y de las sesiones de `Auth` (propuesta preliminar en `adog_MS.md`), que se resuelve en I0.4b.
+El diseño de claves e índices de DynamoDB quedó definido en I0.4b (`adog_MS.md` §3.2, §5.2 y §6.2).
 
 ### 7.1. Decisiones tomadas en I0.4
 
@@ -394,12 +395,14 @@ Cada repositorio tiene su aplicación de SST y se enlaza como submódulo en `rep
 |---|---|---|---|
 | `adogtame-infra` | CloudFront (`Router`), WAF (definido, desactivado), bucket de fotos, temas SNS, rutas `/api/<servicio>` y cluster de Aurora (solo `dev`) | https://dev.adogtame.vieerr.xyz | https://adogtame.vieerr.xyz |
 | `adogtame-web` | Aplicación web (React + Vite) | https://dev.adogtame.vieerr.xyz | https://adogtame.vieerr.xyz |
+| `adogtame-shared` | Librería compartida: adaptadores, contratos, errores, cliente interno, eventos y *outbox* (no se despliega) | — | — |
 | `adogtame-auth-ms` | Microservicio `Auth` | https://auth-api.dev.adogtame.vieerr.xyz | https://auth-api.adogtame.vieerr.xyz |
 | `adogtame-dogs-ms` | Microservicio `Dogs` | https://dogs-api.dev.adogtame.vieerr.xyz | https://dogs-api.adogtame.vieerr.xyz |
 | `adogtame-requests-ms` | Microservicio `Requests` | https://requests-api.dev.adogtame.vieerr.xyz | https://requests-api.adogtame.vieerr.xyz |
 | `adogtame-recommendation-ms` | Microservicio `Recommendation` | https://recommendation-api.dev.adogtame.vieerr.xyz | https://recommendation-api.adogtame.vieerr.xyz |
 
-- **Quién despliega qué:** cada repositorio de servicio y `adogtame-web` se despliega a sí mismo con SST; la integración continua lo hace a `dev` en cada *push* a la rama `dev` (`prod` se despliega desde `main`, solo si está habilitado). `adogtame-infra` despliega solo los recursos compartidos (`Router`, *bucket*, temas SNS, Aurora, SES y operaciones). La librería compartida (`adogtame-shared`) no se despliega: se publica con etiquetas y cada repositorio la instala por versión.
+- **Quién despliega qué:** cada repositorio de servicio y `adogtame-web` se despliega a sí mismo con SST; GitHub Actions lo hace a `dev` en cada *push* a la rama `dev`, con un rol de AWS por OIDC que crea `adogtame-infra` (`prod` se despliega desde `main`, solo si la variable `DEPLOY_PROD` está habilitada). `Auth` y `Dogs` corren sus migraciones después del despliegue. `adogtame-infra` despliega solo los recursos compartidos (`Router`, *bucket*, temas SNS, Aurora, SES y operaciones). La librería compartida (`adogtame-shared`) no se despliega: versiona su `dist/`, se publica con etiquetas y cada repositorio la instala por versión (hoy `v0.2.3`).
+- **Validaciones y ramas:** la estrategia está en `adog_CICD.md`. Hoy la aplica completa el piloto `adogtame-recommendation-ms`; los demás repositorios usan todavía un solo `ci.yml` (tipos y pruebas; en la web, lint y compilación).
 - **Orden de despliegue:** primero `adogtame-infra` (publica en SSM el ID de la distribución, el nombre del bucket de fotos, los temas SNS y, en las etapas con base, el cluster de Aurora), luego `adogtame-web` y los microservicios.
 - **DNS:** los dominios son registros de la zona `vieerr.xyz` en Route 53; SST crea los registros y los certificados.
 - **Cuenta:** perfil de AWS `bier-personal`, región us-east-1.
