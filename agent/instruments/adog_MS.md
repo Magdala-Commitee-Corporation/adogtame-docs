@@ -1,7 +1,7 @@
 # ADOGTAME — Microservicios
 
 > **Derivado de:** `adog_ARCH.md` (arquitectura, datos y comunicación), `adog_MER.md` (modelo conceptual de datos), `adog_CLS.md` (funciones), `adog_RF.md`, `adog_RN.md`, `adog_RNF.md` y `adog_CU.md` (requisitos), `adog_REC.md` (recomendación) y el material de apoyo `support/dev/manejo_roles.md` y `support/dev/solicitudes_verificacion.md`. Si este documento y el ERS difieren, prevalece el ERS y este debe actualizarse; si difiere de `adog_ARCH.md` en una decisión de arquitectura, prevalece `adog_ARCH.md`.
-> Describe **cada uno de los 4 microservicios** (`Auth`, `Dogs`, `Requests` y `Recommendation`): qué datos posee, qué operaciones ofrece, qué reglas aplica, a quién llama y cómo se prueba, y los **flujos que cruzan servicios**. Es una especificación **preliminar** para comenzar la construcción: las rutas, los nombres y los tipos exactos se fijan en el contrato de cada servicio durante el incremento de cimientos (`planning/Adogtame_planificacion_v2.xlsx`).
+> Describe **cada uno de los 4 microservicios** (`Auth`, `Dogs`, `Requests` y `Recommendation`): qué datos posee, qué operaciones ofrece, qué reglas aplica, a quién llama y cómo se prueba, y los **flujos que cruzan servicios**. Es una especificación **preliminar** para comenzar la construcción: las rutas, los nombres y los tipos exactos están en el README de cada repositorio y en `@adogtame/shared/contracts` (plan en `planning/Adogtame_planificacion.xlsx`).
 > Convenciones: los servicios y las rutas llevan nombre en inglés; los textos al usuario, en español. «Registrado» es cualquier usuario con sesión; «Adoptante» es un usuario registrado con rol MIEMBRO, RESCATISTA o ADMINISTRADOR (no REFUGIO); «Publicador» es el usuario registrado que publica un perro (`manejo_roles.md` §3).
 
 ---
@@ -15,7 +15,7 @@
 | `Requests` | `/requests` | `SOLICITUD_ADOPCION`, `SOLICITUD_VERIFICACION` (DynamoDB) | adopción, verificación | RF-06, RF-16 a RF-18, RF-22, RF-24, RF-25 |
 | `Recommendation` | `/recommendation` | `PERFIL_ADOPTANTE` (DynamoDB) | test, recomendaciones | RF-13 a RF-15 |
 
-Cada servicio es una función AWS Lambda con despliegue propio y es **dueño de sus datos**: tiene su propia base de datos y es el único que la lee y escribe. El almacenamiento es políglota: `Auth` y `Dogs` usan PostgreSQL (una base cada uno en un cluster de Amazon Aurora Serverless v2), `Auth` guarda sus sesiones en Amazon DynamoDB y `Requests` y `Recommendation` usan DynamoDB (`adog_ARCH.md` §3.6). Las consultas entre servicios son síncronas (flechas punteadas) y las escrituras que cruzan servicios son eventos por SNS y SQS (flechas gruesas):
+Cada servicio es un conjunto de funciones AWS Lambda con despliegue propio (la API, `Events` y, salvo en `Recommendation`, `Internal`; `Auth` suma el autorizador de sesión) y es **dueño de sus datos**: tiene su propia base de datos y es el único que la lee y escribe. El almacenamiento es políglota: `Auth` y `Dogs` usan PostgreSQL (una base cada uno en un cluster de Amazon Aurora Serverless v2), `Auth` guarda sus sesiones en Amazon DynamoDB y `Requests` y `Recommendation` usan DynamoDB (`adog_ARCH.md` §3.6). Las consultas entre servicios son síncronas (flechas punteadas) y las escrituras que cruzan servicios son eventos por SNS que llegan directo a la función consumidora (flechas gruesas):
 
 ```mermaid
 flowchart LR
@@ -45,7 +45,7 @@ flowchart LR
 
 ### 2.1. Identidad de cada petición
 
-Todas las rutas públicas pasan por el autorizador de API Gateway, que valida la sesión contra `Auth` y entrega al servicio la **identidad** de la petición:
+Todas las rutas públicas pasan por el autorizador de API Gateway, una función de `Auth` que valida la sesión en su tabla de DynamoDB y entrega al servicio la **identidad** de la petición:
 
 | Dato | Descripción |
 |---|---|
@@ -105,7 +105,7 @@ Se calculan al consultar: la edad del perro, la lista de recomendaciones (RN-47)
 - **Datos replicados mínimos** (`adog_MER.md`): `id_publicador` en la solicitud de adopción y la marca `publicador_eliminado` en el perro.
 - **Sin transacciones entre servicios:** solo se garantizan transacciones dentro de la base de cada servicio. Las operaciones que cruzan servicios usan idempotencia y reintento (sección 8) y pueden dejar una inconsistencia temporal entre un paso y otro.
 - **Unicidad:** cada regla de unicidad vive en la base del servicio dueño (el correo en `Auth`; las pendientes en `Requests`). Entre servicios solo hay comprobaciones por llamada, con una carrera posible que se documenta en el flujo F1.
-- **DynamoDB:** el diseño de cada tabla parte de sus accesos; las claves e índices de las secciones 3.2 (sesiones), 5.2 y 6.2 son una **propuesta preliminar** que se confirma durante el incremento de cimientos. Las lecturas que sostienen una unicidad (candados) son fuertemente consistentes. Las claves llevan prefijo de tipo (por ejemplo `USER#`) y las expiraciones usan el TTL nativo.
+- **DynamoDB:** el diseño de cada tabla parte de sus accesos (secciones 3.2, 5.2 y 6.2). Las lecturas que sostienen una unicidad (candados) son fuertemente consistentes. Las claves llevan prefijo de tipo (por ejemplo `SESSION#`) y las expiraciones usan el TTL nativo.
 
 ---
 
@@ -134,18 +134,20 @@ Invariantes: todo usuario tiene exactamente un rol; el perfil corresponde al rol
 | `usuario_rol` | (`id_usuario`, `id_rol`) | FK a `usuario` y `rol`. Además `UNIQUE (id_usuario)`: la base garantiza que cada usuario tenga **un solo rol**. Índice por `id_rol` para los listados y el recuento de administradores. |
 | `persona` | `id_persona` (UUID) | FK y `UNIQUE` a `usuario`. `CHECK` del teléfono (10 dígitos, inicia con 09). La mayoría de edad se valida en el servicio, porque un `CHECK` con la fecha actual no es determinista. |
 | `refugio` | `id_refugio` (UUID) | FK y `UNIQUE` a `usuario`. `CHECK` del teléfono y de la página web (`http` o `https`). |
+| `cuenta_por_solicitud` | `id_solicitud` (UUID) | Cuenta de refugio creada por cada solicitud aprobada: clave de idempotencia de `crearCuentaRefugio` (flujo F2). |
 | `outbox` | `id_evento` (UUID) | Eventos por publicar (`adog_ARCH.md` §4.2): tipo, datos, fecha y fecha de envío. Índice parcial sobre los pendientes. |
 
 Que el perfil corresponda al rol (persona para MIEMBRO, RESCATISTA y ADMINISTRADOR; refugio para REFUGIO) y que siempre quede un administrador activo (RN-11) lo controla el servicio dentro de una transacción.
 
-**Sesiones y enlaces (Amazon DynamoDB, tabla `auth-sessions`).** Propuesta preliminar (I0.4b):
+**Sesiones y enlaces (Amazon DynamoDB, tabla `Sessions`).**
 
 | Elemento | Clave (PK) | Contenido | Para qué |
 |---|---|---|---|
-| Sesión | `SESSION#hash` | Usuario, rol, fechas de creación y última actividad; `expiraEn` (TTL) = última actividad + 30 min. | Validar la sesión en cada petición **sin despertar Aurora**. La última actividad se actualiza como máximo una vez por minuto. |
+| Sesión | `SESSION#hash` | Usuario, rol, perfiles, fechas de creación y última actividad; `expiraEn` (TTL) = última actividad + 30 min. | Validar la sesión en cada petición **sin despertar Aurora**. La última actividad se actualiza como máximo una vez por minuto. |
 | Enlace de correo | `TOKEN#hash` | Usuario, tipo, correo nuevo y fecha de creación; `expiraEn` (TTL) = 10 min o 24 h según el tipo. | Validar un enlace por su hash. Usarlo es un `DeleteItem` condicional (existe y no expiró): si llega dos veces, solo una funciona. |
+| Evento procesado | `EVENT#id` | `expiraEn` (TTL, 7 días). | Idempotencia del consumidor sin despertar Aurora. |
 
-Índice secundario **GSI1** (`idUsuario` / `tipo#fecha`): cerrar todas las sesiones de un usuario e invalidar el enlace anterior del mismo tipo al emitir uno nuevo. El TTL de DynamoDB borra con retraso (hasta unas 48 h), por lo que **cada lectura vuelve a comprobar `expiraEn`**; el TTL solo hace la limpieza, sin costo. Entre esta tabla y la base `auth` no hay integridad automática: al iniciar sesión y al renovarla se comprueba en PostgreSQL que la cuenta siga activa, y dar de baja una cuenta cierra sus sesiones.
+Índice secundario **PorUsuario** (`idUsuario` / `tipoFecha`): cerrar todas las sesiones de un usuario e invalidar el enlace anterior del mismo tipo al emitir uno nuevo. El TTL de DynamoDB borra con retraso (hasta unas 48 h), por lo que **cada lectura vuelve a comprobar `expiraEn`**; el TTL solo hace la limpieza, sin costo. Entre esta tabla y la base `auth` no hay integridad automática: al iniciar sesión se comprueba en PostgreSQL que la cuenta siga activa, y dar de baja una cuenta cierra sus sesiones (validar o renovar una sesión no consulta PostgreSQL).
 
 ### 3.3. Operaciones públicas
 
@@ -174,7 +176,7 @@ Que el perfil corresponda al rol (persona para MIEMBRO, RESCATISTA y ADMINISTRAD
 
 | Operación | La usa | Descripción |
 |---|---|---|
-| `validarSesion` | Autorizador | Devuelve la identidad (usuario, perfil y rol) y actualiza la última actividad; rechaza sesiones expiradas o de cuentas eliminadas. |
+| `validarSesion` | (disponible; el autorizador lee las sesiones directamente) | Devuelve la identidad (usuario, perfil y rol) y actualiza la última actividad; `null` si no hay sesión válida. |
 | `obtenerPublicadores` / `obtenerContactoSolicitante` | `Dogs`, `Requests` | Datos de varios usuarios en lote (nombre, foto, tipo de cuenta, verificación y, si hay sesión, contacto). |
 | `existeCuentaConCorreo` | `Requests` | Indica si un correo pertenece a una cuenta, activa o eliminada. |
 | `crearCuentaRefugio` | `Requests` | Crea cuenta, perfil y enlace para definir la contraseña en su propia transacción, idempotente por el id de la solicitud; **no** consulta a `Requests` porque ya viene de una solicitud. |
@@ -187,7 +189,7 @@ Que el perfil corresponda al rol (persona para MIEMBRO, RESCATISTA y ADMINISTRAD
 | `Dogs` | Listar los perros de un perfil público. |
 
 **Eventos que publica:** `CuentaEliminada` y `CuentaRestaurada` (los consumen `Dogs`, `Requests` y `Recommendation`) y `CorreoSolicitado` (lo consume el propio `Auth` para enviar los enlaces).
-**Eventos que consume:** `RescatistaAprobado` (cambia el rol de MIEMBRO a RESCATISTA, idempotente por el id de la solicitud).
+**Eventos que consume:** `RescatistaAprobado` (cambia el rol de MIEMBRO a RESCATISTA, también en las sesiones abiertas) y `CorreoSolicitado` (envía el correo por SES).
 
 ### 3.6. Adaptadores y requisitos
 
@@ -214,15 +216,15 @@ Es dueño de **los perros y todo lo que los rodea**: publicación, fotos, estado
 | `RAZA`, `COLOR` | Catálogos; un valor en uso solo se desactiva. |
 | `FAVORITO` | Clave compuesta de usuario y perro; el usuario es una referencia lógica a `Auth`. |
 
-Un perro se oculta cuando su publicador es dado de baja (RN-16). Como `Dogs` no puede consultar a los usuarios, `Auth` lo comunica por la llamada interna de baja o restauración y `Dogs` lo conserva como la marca `publicador_eliminado` (`adog_MER.md`, datos replicados).
+Un perro se oculta cuando su publicador es dado de baja (RN-16). Como `Dogs` no puede consultar a los usuarios, `Auth` lo comunica con los eventos `CuentaEliminada` y `CuentaRestaurada` y `Dogs` lo conserva como la marca `publicador_eliminado` (`adog_MER.md`, datos replicados).
 
-**Almacenamiento (PostgreSQL en Amazon Aurora Serverless).** Es el servicio relacional del sistema: conserva las tablas `PERRO`, `FOTO_PERRO`, `RAZA`, `COLOR` y `FAVORITO` con las claves foráneas y las restricciones `CHECK` y `UNIQUE` de `adog_MER.md` §4, **solo entre sus propias tablas**; `id_publicador` e `id_usuario` (favoritos) son referencias lógicas sin clave foránea. Los filtros del listado se apoyan en índices sobre el estado, la visibilidad (`eliminado` y `publicador_eliminado`), la fecha de publicación, la raza, el color, el tamaño, el género y el pelaje, y sobre el nombre. Tiene sus propias migraciones y credenciales.
+**Almacenamiento (PostgreSQL en Amazon Aurora Serverless).** Es el servicio relacional del sistema: conserva las tablas `PERRO`, `FOTO_PERRO`, `RAZA`, `COLOR` y `FAVORITO` con las claves foráneas y las restricciones `CHECK` y `UNIQUE` de `adog_MER.md` §4, **solo entre sus propias tablas**; `id_publicador` e `id_usuario` (favoritos) son referencias lógicas sin clave foránea. Los filtros del listado se apoyan en índices sobre el estado, la visibilidad (`eliminado` y `publicador_eliminado`), la fecha de publicación, la raza, el color, el tamaño, el género y el pelaje, y sobre el nombre. Además tiene las tablas `outbox`, `evento_procesado` (eventos ya aplicados) y `cuenta_cambio` (último cambio de cuenta aplicado). Tiene sus propias migraciones; se conecta a la base `dogs` por la Data API con el secreto compartido del cluster.
 
 ### 4.3. Operaciones públicas
 
 | Método y ruta | RF | Quién | Qué hace y reglas principales |
 |---|---|---|---|
-| `GET /dogs` | RF-01 | Público | Lista `{ items, total, pagina, limite }` de perros disponibles en tarjetas y los filtra por raza, edad, tamaño, género, pelaje, color, esterilizado, fecha de publicación y nombre. Excluye los perros eliminados y los de cuentas dadas de baja (`publicador_eliminado`). |
+| `GET /dogs` | RF-01 | Público | Lista `{ items, total, pagina, limite }` de perros disponibles en tarjetas y los filtra por raza, edad, tamaño, género, pelaje, color, esterilizado, fecha de publicación y nombre. Excluye los perros eliminados y los de cuentas dadas de baja (`publicador_eliminado`), salvo que un administrador pida `incluirEliminados=true`. |
 | `GET /dogs/{id}` | RF-02, RF-29 | Público; ADMINISTRADOR ve también eliminados | Ficha con fotos, datos físicos, información médica y publicador (pedido a `Auth`). Un adoptado se muestra con «Adoptado»; un eliminado o de una cuenta dada de baja responde 404. |
 | `POST /dogs` | RF-19 | Registrado | Publica el perro como disponible: valida los datos (peso de 0,5 a 90 kg; fecha de nacimiento no futura ni de más de 20 años), raza y color activos y fotos subidas antes con `POST /dogs/photos` y enviadas como `fotos: [clave]` (de 1 a 5, validadas por su contenido al subirlas; `Dogs` las mueve a su ubicación final). Si falla el almacenamiento, no queda nada incompleto (RNF-11). |
 | `POST /dogs/photos` | RF-19 | Registrado | Sube **una** foto (multipart, campo `file`) a `tmp/` y responde 201 `{ clave }`; el perro se crea o edita después con `fotos: [clave]` (de 1 a 5; en la edición, las claves nuevas y las finales que se conservan). La clave de `tmp/` caduca en 1 día. |
@@ -240,9 +242,9 @@ Un perro se oculta cuando su publicador es dado de baja (RN-16). Como `Dogs` no 
 
 | Operación | La usa | Descripción |
 |---|---|---|
-| `consultarPerro` (en lote) | `Requests` | Datos y estado de varios perros; no devuelve eliminados. |
-| Candidatos | `Recommendation` | Perros disponibles, no propios y compatibles con el filtro del test, con los atributos que usa la fórmula. |
-| `marcarAdoptado` | `Requests` | Marca adoptado, idempotente; con origen `Requests` no vuelve a llamarla. |
+| `consultarPerros` | `Requests` | Datos y estado de hasta 100 perros; no devuelve eliminados. |
+| `candidatos` | `Recommendation` | Perros disponibles, no propios y compatibles con el filtro del test, con los atributos que usa la fórmula. |
+| `marcarAdoptado` | (disponible; `Requests` usa el evento `AdopcionAceptada`) | Marca adoptado, idempotente; con origen `Requests` no publica `PerroAdoptado`. |
 | `listarPerrosDePublicador` | `Auth` | Perros visibles de un perfil público. No llama de vuelta a `Auth`. |
 
 ### 4.5. Llamadas que realiza
@@ -277,16 +279,18 @@ Es dueño de **las solicitudes que alguien resuelve**: las de adopción (el adop
 | `SOLICITUD_ADOPCION` | Estados pendiente, aceptada, rechazada y cancelada. El `mensaje` conserva el teléfono vigente al solicitar y no se actualiza (RN-30). |
 | `SOLICITUD_VERIFICACION` | Tipos rescatista y refugio, con las restricciones de coherencia de `solicitudes_verificacion.md` §2.4: una sola pendiente por rescatista y un solo correo pendiente por refugio (sin distinguir mayúsculas); al resolver un refugio se anulan `correo_solicitante` y `datos_registro`. |
 
-**Almacenamiento (Amazon DynamoDB, una tabla `requests`).** Propuesta preliminar:
+**Almacenamiento (Amazon DynamoDB, una tabla `Requests`).**
 
 | Elemento | Clave (PK / SK) | Contenido | Para qué |
 |---|---|---|---|
-| Solicitud de adopción | `ADOPT#id` / `ADOPT` | Perro, **publicador (copia)**, solicitante, estado, mensaje y fechas. | Lectura y resolución por id. |
+| Solicitud de adopción | `ADOPT#id` / `ADOPT` | Perro, `nombrePerro` y **publicador** (copias), solicitante, estado, mensaje y fechas. | Lectura y resolución por id. |
 | Candado de adopción | `PENDING#perro#solicitante` / `LOCK` | Id de la solicitud. Se crea con la solicitud en una transacción con la condición «no existe» y se borra al resolverla. | Una sola pendiente por perro y adoptante. |
 | Solicitud de verificación | `VERIF#id` / `VERIF` | Tipo, estado, usuario, correo y datos del formulario (solo refugio), administrador y fechas. Al resolver se quitan correo y datos. | Lectura y resolución por id. |
 | Candados de verificación | `PENDING#RESCUER#usuario` y `PENDING#SHELTER#correo en minúsculas` / `LOCK` | Id de la solicitud; se borran al resolver. | Una sola pendiente por rescatista y por correo de refugio; la lectura del candado responde `existeSolicitudRefugioPendiente`. |
+| Evento del *outbox* | `OUTBOX#id` / `EVENTO` | Tipo, fecha, datos y marca `pendiente`; expira a los 7 días. | Publicar en SNS lo que se guardó junto con el cambio. |
+| Evento procesado y orden | `EVENT#id` / `DONE` y `ORDER#clave` / `DATE` | Expiración (30 días) y última fecha aplicada por cuenta. | Idempotencia y eventos desordenados. |
 
-Índices secundarios: **GSI1** (`PERSONA#id` o `USER#id` / fecha) para el historial del adoptante y la última solicitud de un rescatista (espera de 5 minutos); **GSI2** (`PUB#publicador` / estado y fecha) para las solicitudes recibidas y la baja de una cuenta; **GSI3** (`DOG#perro` / estado y fecha) para rechazar las pendientes de un perro; **GSI4** (`VSTATE#PENDIENTE` / fecha, solo solicitudes pendientes) para la cola del administrador.
+Índices secundarios: **PorSolicitante** (`USER#id` / tipo y fecha) para el historial del adoptante y la última solicitud de un rescatista (espera de 5 minutos); **PorPublicador** (`PUB#publicador` / fecha) para las solicitudes recibidas y la baja de una cuenta; **PendientesPorPerro** (`DOG#perro` / fecha, solo pendientes) para rechazar las de un perro; **ColaVerificacion** (`VSTATE#PENDIENTE` / fecha, solo pendientes) para la cola del administrador, y **Pendientes** (solo eventos sin enviar) para el *outbox*. Ninguna regla de unicidad depende de ellos.
 
 ### 5.3. Operaciones públicas: módulo de adopción
 
@@ -314,8 +318,7 @@ Es dueño de **las solicitudes que alguien resuelve**: las de adopción (el adop
 
 | Operación | La usa | Descripción |
 |---|---|---|
-| `rechazarPendientesDelPerro` | `Dogs` | Rechaza las solicitudes pendientes de un perro (adoptado manualmente o eliminado); idempotente y sin aviso. |
-| `darBajaCuenta` / `restaurarCuenta` | `Auth` | Rechaza las solicitudes de adopción pendientes enviadas y recibidas por la cuenta; al restaurar no se reabren. El tratamiento de una solicitud de rescatista pendiente está abierto (sección 9). |
+| `rechazarPendientesDelPerro` | (disponible; `Dogs` usa los eventos `PerroAdoptado` y `PerroEliminado`) | Rechaza las solicitudes pendientes de un perro; idempotente y sin aviso. |
 | `existeSolicitudRefugioPendiente` | `Auth` | Indica si un correo está reservado por una solicitud de refugio pendiente. |
 
 ### 5.6. Llamadas que realiza
@@ -326,7 +329,7 @@ Es dueño de **las solicitudes que alguien resuelve**: las de adopción (el adop
 | `Dogs` | Comprobar disponibilidad y propiedad del perro; obtener los datos de varios perros, en lote. |
 
 **Eventos que publica:** `AdopcionAceptada` (lo consume `Dogs`), `RescatistaAprobado` (lo consume `Auth`) y `CorreoSolicitado` (lo consume el propio `Requests` para enviar los resultados de verificación).
-**Eventos que consume:** `PerroAdoptado` y `PerroEliminado` (rechaza las pendientes del perro) y `CuentaEliminada` (rechaza las pendientes de la cuenta, como solicitante o como publicador, y su solicitud de rescatista pendiente).
+**Eventos que consume:** `PerroAdoptado` y `PerroEliminado` (rechaza las pendientes del perro), `CuentaEliminada` (rechaza las pendientes de la cuenta, como solicitante o como publicador, y su solicitud de rescatista pendiente; al restaurar no se reabren) y `CorreoSolicitado` (envía el resultado de una verificación).
 
 ### 5.7. Adaptadores y requisitos
 
@@ -350,21 +353,20 @@ Es dueño del **test de estilo de vida y de las recomendaciones**. Guarda las re
 |---|---|
 | `PERFIL_ADOPTANTE` | Respuestas del test de una persona (7 preguntas, con comentario opcional de hasta 150 caracteres). Se borra de forma definitiva (RN-53). `id_persona` es una referencia lógica a `Auth`. |
 
-**Almacenamiento (Amazon DynamoDB, una tabla `recommendation`).** Un solo elemento por persona: clave `PERSONA#id` / `TEST`, con las respuestas, el comentario y la fecha de actualización. Guardar o reemplazar es una escritura; borrar el test es una eliminación definitiva (RN-53). No necesita índices; las recomendaciones no se guardan (RN-47).
+**Almacenamiento (Amazon DynamoDB, una tabla `Recommendation`).** Un solo elemento por persona: clave `PERSONA#id` / `TEST`, con las respuestas, el comentario, `idUsuario` y la fecha de actualización. Guardar o reemplazar es una escritura; borrar el test es una eliminación definitiva (RN-53). El índice **PorUsuario** permite encontrar el test al recibir `CuentaEliminada`, que solo trae `idUsuario`. La misma tabla lleva el contador mensual de llamadas a la IA (`CUOTA#aaaa-mm` / `IA`). Las recomendaciones no se guardan (RN-47).
 
 ### 6.3. Operaciones públicas
 
 | Método y ruta | RF | Quién | Qué hace y reglas principales |
 |---|---|---|---|
-| `GET /recommendation/test` | RF-13 | Adoptante | Devuelve las respuestas guardadas del propio usuario. Nadie más las ve, ni el administrador (RN-41). |
+| `GET /recommendation/test` | RF-13 | Adoptante | Devuelve las respuestas guardadas del propio usuario (404 si no hizo el test). Nadie más las ve, ni el administrador (RN-41). |
 | `PUT /recommendation/test` | RF-13, RF-15 | Adoptante | Valida las respuestas obligatorias y guarda o reemplaza el test. El aviso de privacidad se muestra antes de empezar. Los refugios no realizan el test (RN-42). |
 | `DELETE /recommendation/test` | RF-15 | Adoptante | Con confirmación, borra el test de forma definitiva. |
 | `GET /recommendation/recommendations` | RF-14 | Adoptante | Genera 6 recomendaciones (flujo F8) y responde `{ recomendaciones: [{ perro: { idPerro, nombre, fechaNacimiento, tamano, sexo, estado, fotoPrincipal }, porQueEncaja, loQueDebesSaber }], fuente: "ia" \| "respaldo", mensaje? }` (`mensaje` solo si no hay candidatos, MSG-REC-03). Sin test, 404 «Realiza el test para recibir recomendaciones.». |
 
 ### 6.4. Operaciones internas que expone
 
-| Operación | La usa | Descripción |
-|---|---|---|
+Ninguna.
 
 ### 6.5. Llamadas que realiza
 
@@ -373,11 +375,11 @@ Es dueño del **test de estilo de vida y de las recomendaciones**. Guarda las re
 | `Dogs` | Obtener los perros candidatos (disponibles, no propios y compatibles). |
 | Servicio de IA (adaptador, Google Gemini) | Elegir 6 de los 20 mejores y redactar «Por qué encaja» y «Lo que debes saber». |
 
-**Eventos que consume:** `CuentaEliminada` (borra el test de la cuenta, RF-11, RF-28).
+**Eventos que consume:** `CuentaEliminada` (borra el test de la cuenta, RF-11, RF-28). `CuentaRestaurada` no se consume.
 
 ### 6.6. Adaptadores y requisitos
 
-Usa el adaptador de **IA**. Requisitos: RNF-02 (20 s), RNF-09 (solo respuestas del test y atributos de los perros, nunca identidad ni ubicación), RNF-11, RNF-13, RNF-15, RNF-18 (tope de USD 5 al mes) y RNF-19 (el comentario y las descripciones se envían como datos, nunca como instrucciones).
+Usa el adaptador de **IA** (Google Gemini, `gemini-3.5-flash-lite` por omisión, con la clave como secreto de SST). Sin clave, al llegar al tope de 1 500 llamadas al mes, o si la IA falla, responde el respaldo. Requisitos: RNF-02 (20 s), RNF-09 (solo respuestas del test y atributos de los perros, nunca identidad ni ubicación), RNF-11, RNF-13, RNF-15, RNF-18 (tope de USD 5 al mes) y RNF-19 (el comentario y las descripciones se envían como datos, nunca como instrucciones).
 
 ### 6.7. Pruebas clave
 
@@ -391,12 +393,13 @@ Test incompleto; solo el dueño accede a su test; refugio rechazado; la respuest
 
 | Operación | La expone | La usa | Escritura | Idempotencia |
 |---|---|---|---|---|
-| `validarSesion` | `Auth` | Autorizador (todos) | No (actualiza la última actividad) | — |
+| `validarSesion` | `Auth` | (sin uso: el autorizador lee las sesiones) | No (actualiza la última actividad) | — |
 | `obtenerPublicadores` / `obtenerContactoSolicitante` | `Auth` | `Dogs`, `Requests` | No | — |
 | `existeCuentaConCorreo` | `Auth` | `Requests` | No | — |
 | `crearCuentaRefugio` | `Auth` | `Requests` | Sí | Clave: id de la solicitud |
 | `existeSolicitudRefugioPendiente` | `Requests` | `Auth` | No | — |
-| `consultarPerro` (lote, candidatos) | `Dogs` | `Requests`, `Recommendation` | No | — |
+| `consultarPerros` | `Dogs` | `Requests` | No | — |
+| `candidatos` | `Dogs` | `Recommendation` | No | — |
 | `listarPerrosDePublicador` | `Dogs` | `Auth` | No | — |
 
 **Eventos**
@@ -404,10 +407,12 @@ Test incompleto; solo el dueño accede a su test; refugio rechazado; la respuest
 | Evento | Lo publica | Lo consumen | Idempotencia |
 |---|---|---|---|
 | `AdopcionAceptada` | `Requests` | `Dogs` | Clave: id de la solicitud |
-| `PerroAdoptado` / `PerroEliminado` | `Dogs` | `Requests` | Clave: id del perro y motivo |
+| `PerroAdoptado` / `PerroEliminado` | `Dogs` | `Requests` | Solo rechaza las solicitudes anteriores al evento |
 | `RescatistaAprobado` | `Requests` | `Auth` | Clave: id de la solicitud |
 | `CuentaEliminada` / `CuentaRestaurada` | `Auth` | `Dogs`, `Requests`, `Recommendation` | Clave: id del usuario y fecha del cambio |
-| `CorreoSolicitado` | `Auth`, `Requests` | El mismo servicio | Clave: id del evento |
+| `CorreoSolicitado` | `Auth`, `Requests` | El mismo servicio | `idEvento` |
+
+Todo consumidor recuerda además el `idEvento` ya procesado. `Dogs` expone `marcarAdoptado`, `Requests` expone `rechazarPendientesDelPerro` y `Auth` expone `validarSesion`, que hoy ningún servicio llama.
 
 Reglas de las llamadas: ver la sección 2.4 y `adog_ARCH.md` §3.2 y §4.3.
 
@@ -415,13 +420,13 @@ Reglas de las llamadas: ver la sección 2.4 y `adog_ARCH.md` §3.2 y §4.3.
 
 ## 8. Flujos que cruzan servicios
 
-Cada flujo sigue la sección 2.4: las consultas son síncronas y las escrituras en otros servicios se hacen por eventos, que se reintentan solos hasta aplicarse o terminar en la cola de mensajes fallidos.
+Cada flujo sigue la sección 2.4: las consultas son síncronas y las escrituras en otros servicios se hacen por eventos, que Lambda reintenta hasta aplicarlos o dejarlos en la cola de mensajes fallidos (DLQ).
 
 ### F1. Registro con correo reservado
 
 1. `Auth` valida los datos y consulta a `Requests` si el correo tiene una solicitud de refugio pendiente.
 2. `Auth` crea la cuenta, el token de confirmación y el evento `CorreoSolicitado` en una sola transacción; su consumidor envía el correo.
-3. Si el correo no sale, SQS lo reintenta; si se agotan los intentos, la cuenta existe y el usuario puede pedir el reenvío. No se pierden datos.
+3. Si el correo no sale, Lambda lo reintenta; si se agotan los intentos, el evento queda en la DLQ, la cuenta existe y el usuario puede pedir el reenvío. No se pierden datos.
 
 *Riesgo asumido:* entre la consulta y la creación puede entrar una solicitud de refugio con el mismo correo; se mitiga porque la aprobación vuelve a comprobar que el correo no pertenezca a una cuenta.
 
@@ -430,7 +435,7 @@ Cada flujo sigue la sección 2.4: las consultas son síncronas y las escrituras 
 1. `Requests` comprueba que la solicitud siga pendiente y vuelve a validar `datos_registro`.
 2. `Requests` llama a `Auth.crearCuentaRefugio` con el id de la solicitud como clave. `Auth`, en una sola transacción propia, crea la cuenta (correo confirmado, sin contraseña, rol REFUGIO), su perfil y el enlace para definir la contraseña (10 min).
 3. Con la cuenta creada, `Requests` marca la solicitud como aprobada, registra administrador y fecha, vincula `id_usuario` y anula `correo_solicitante` y `datos_registro`.
-4. `Auth` envía el correo de aprobación con el enlace (por su evento `CorreoSolicitado`, guardado junto con la cuenta).
+4. `Auth` envía dos correos, por los eventos `CorreoSolicitado` guardados junto con la cuenta: el aviso de aprobación y el enlace para definir la contraseña.
 
 *Fallos:* si falla el paso 2, no queda nada y el administrador reintenta. Si falla el paso 3, la solicitud sigue pendiente y reintentar no duplica la cuenta (clave de idempotencia). Si falla el correo, no se deshace nada y la contraseña se define luego con «Recuperar contraseña».
 *Correo (decidido):* el aviso de aprobación del refugio, que contiene el enlace de `Auth`, lo envía `Auth` al crear la cuenta; los demás resultados (rechazos y aprobación de rescatista) los envía `Requests`.
@@ -484,14 +489,14 @@ Decididos antes: los dos datos replicados (`id_publicador` y `publicador_elimina
 
 | # | Punto | Decisión |
 |---|---|---|
-| 1 | Motor relacional de `Dogs` y costo | Aurora Serverless v2 con Data API y pausa automática; presupuesto de AWS de USD 20 al mes (`adog_ARCH.md` §3.6 y §5.1). En I0.4 el mismo cluster aloja también la base de `Auth`. |
+| 1 | Motor relacional de `Dogs` y costo | Aurora Serverless v2 con Data API y pausa automática; presupuesto de AWS previsto en USD 20 al mes y configurado en USD 15 (`adog_ARCH.md` §3.6 y §5.1). En I0.4 el mismo cluster aloja también la base de `Auth`. |
 | 2 | Quién envía cada correo | `Auth` envía todos los enlaces, incluido el aviso de aprobación del refugio; `Requests` envía los resultados de verificación (flujos F2 y F3). |
 | 3 | Solicitud de rescatista pendiente de una cuenta dada de baja | Pasa a **rechazada** al consumir `CuentaEliminada`, igual que las de adopción (RN-10). Si la cuenta se restaura, no se reabre. |
 | 4 | Orden de las fotos al publicar | Las fotos se suben antes, de una en una, con clave temporal; al crear el perro se pasan las claves (`adog_ARCH.md` §4.5). |
-| 5 | Comunicación entre servicios | Consultas síncronas; escrituras por eventos con SNS, SQS y *outbox* (sección 2.4 y `adog_ARCH.md` §4). |
+| 5 | Comunicación entre servicios | Consultas síncronas; escrituras por eventos con SNS directo a Lambda, DLQ en SQS y *outbox* (sección 2.4 y `adog_ARCH.md` §4). |
 | 6 | Valores finales | Tiempos límite y tamaño máximo por foto (2 MB) en `adog_ARCH.md` §4.4; sesión en *cookie* HttpOnly. |
 
-Pendiente: el diseño de DynamoDB. Las claves e índices de las secciones 3.2 (sesiones), 5.2 y 6.2 son preliminares y se confirman en I0.4b. La tabla de `Requests` suma los registros de su *outbox*; `Auth` y `Dogs` lo guardan en una tabla `outbox` de su base PostgreSQL.
+El diseño de DynamoDB (secciones 3.2, 5.2 y 6.2) quedó definido en I0.4b. `Requests` guarda su *outbox* en la misma tabla; `Auth` y `Dogs`, en una tabla `outbox` de su base PostgreSQL.
 
 En I0.4 se decidió que `Auth` use PostgreSQL (base `auth`) para cuentas, roles y perfiles, y DynamoDB solo para sesiones y enlaces (sección 3.2 y `adog_ARCH.md` §7.1).
 

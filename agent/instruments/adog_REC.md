@@ -306,7 +306,7 @@ La IA debe responder en un máximo de **20 segundos**, incluido un posible cold 
 
 ### 7.6 Proveedor
 
-El proveedor y el modelo de IA no están definidos (decisión abierta 4, sección 14.2). El acceso al Servicio de IA se encapsula en una capa de abstracción para poder sustituirlo sin modificar la lógica de negocio (RNF-13).
+El proveedor es Google Gemini, modelo Flash-Lite (`gemini-3.5-flash-lite` por omisión; `adog_ARCH.md` §3.5). El acceso al Servicio de IA se encapsula en una capa de abstracción para poder sustituirlo sin modificar la lógica de negocio (RNF-13).
 
 ---
 
@@ -507,7 +507,7 @@ Revisión breve (tres consultas, nov-2026); varias fuentes son resúmenes de div
 | 1 | ¿Se aprueban los pesos, las penalizaciones y las bandas de edad como valores iniciales? | Definen qué 20 candidatos recibe la IA y el orden del respaldo. |
 | 2 | ¿Se incluye un botón «¿Te sirvió esta recomendación?»? | Sería la única forma de evaluar el módulo sin seguimiento posterior a la adopción. |
 | 3 | ¿Se limita el número de consultas por adoptante al día? | Protegería el presupuesto de USD 5 frente a recargas repetidas. |
-| 4 | ¿Qué proveedor y modelo de IA se usa? | Define el costo real, la latencia y la calidad; debe encapsularse para poder sustituirlo (RNF-13). |
+| 4 | ¿Qué proveedor y modelo de IA se usa? | **Resuelta:** Google Gemini, Flash-Lite, encapsulado tras un adaptador (RNF-13), con un tope de 1 500 llamadas al mes. |
 | 5 | ¿El visitante puede hacer el test sin guardarlo? | Podría atraer registros, pero duplica el flujo. Se propone que no. |
 
 ---

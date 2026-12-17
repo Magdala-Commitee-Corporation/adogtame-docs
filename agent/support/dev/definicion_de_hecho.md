@@ -6,7 +6,7 @@ Una historia está **hecha** cuando cumple todo lo siguiente. Es la sección «L
 
 - [ ] El código está en el repositorio del servicio (o de la web, la infraestructura o la librería compartida) que corresponde, en una rama `ado-<n>-<slug>`.
 - [ ] El PR apunta a `dev`, lo revisó el compañero y está fusionado. El PR enlaza la incidencia de Linear.
-- [ ] La integración continua pasó en verde: comprobación de tipos y pruebas; en la web, además, lint y compilación (`build`).
+- [ ] La integración continua pasó en verde: comprobación de tipos y pruebas; en la web, además, lint y compilación (`build`). Los repositorios que ya adoptaron `adog_CICD.md` exigen el check `CI` (lint, tipos, pruebas unitarias y de integración).
 - [ ] La integración continua desplegó el cambio a `dev` sin errores.
 
 ## Pruebas y calidad
